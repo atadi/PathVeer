@@ -36,6 +36,7 @@ public sealed class CloudHeartbeatService : BackgroundService
     private readonly string _appVersion;
 
     private volatile bool _stopHeartbeating;
+    private readonly SemaphoreSlim _heartbeatGate = new(1, 1);
 
     public CloudHeartbeatService(
         CloudRegistrationStore store,
@@ -45,7 +46,8 @@ public sealed class CloudHeartbeatService : BackgroundService
     {
         _store = store;
         _client = client;
-        _options = options;
+        _options = options ?? throw new ArgumentNullException(nameof(options));
+        _options.Validate();
         _logger = logger;
         _appVersion = ProductIdentity.Version;
     }
@@ -63,26 +65,33 @@ public sealed class CloudHeartbeatService : BackgroundService
             return;
         }
 
-        // First beat happens after one jittered interval so startup is never
-        // blocked waiting on Cloud.
+        // The first heartbeat is sent immediately after startup when the
+        // device is enrolled. Subsequent heartbeats use the jittered cadence.
+        // Startup is not blocked: BeatOnceAsync is best-effort and returns
+        // quickly for un-enrolled installations.
+        bool firstBeat = true;
         while (!stoppingToken.IsCancellationRequested
                && !_stopHeartbeating)
         {
-            try
+            if (!firstBeat)
             {
-                await Task.Delay(
-                    JitteredInterval(),
-                    stoppingToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
+                try
+                {
+                    await Task.Delay(
+                        JitteredInterval(),
+                        stoppingToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
 
-            if (_stopHeartbeating)
-            {
-                break;
+                if (_stopHeartbeating)
+                {
+                    break;
+                }
             }
+            firstBeat = false;
 
             await BeatOnceAsync(stoppingToken);
         }
@@ -91,6 +100,9 @@ public sealed class CloudHeartbeatService : BackgroundService
     public async Task BeatOnceAsync(
         CancellationToken cancellationToken)
     {
+        await _heartbeatGate.WaitAsync(cancellationToken);
+        try
+        {
         CloudRegistrationRecord record =
             await _store.LoadRegistrationAsync(cancellationToken);
 
@@ -173,13 +185,19 @@ public sealed class CloudHeartbeatService : BackgroundService
                 ex,
                 "PathVeer Cloud heartbeat failed. Will retry with backoff.");
         }
+        }
+        finally
+        {
+            _heartbeatGate.Release();
+        }
     }
 
     private TimeSpan JitteredInterval()
     {
-        // Full jitter: interval * [0.5, 1.5) around the configured cadence.
+        // Bounded jitter: interval * [min, max) around the configured cadence.
         double baseMs = _options.HeartbeatInterval.TotalMilliseconds;
-        double jitterFactor = 0.5 + Jitter.NextDouble();
+        double span = _options.HeartbeatJitterMaxFactor - _options.HeartbeatJitterMinFactor;
+        double jitterFactor = _options.HeartbeatJitterMinFactor + (span * Jitter.NextDouble());
         return TimeSpan.FromMilliseconds(baseMs * jitterFactor);
     }
 }
