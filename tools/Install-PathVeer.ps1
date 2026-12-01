@@ -261,6 +261,17 @@ function Install-Payload {
 
     Write-Step 'Swapping binaries into the install root...'
 
+    # Preserve the installed service configuration (including Cloud.BaseUrl and
+    # any operator-tuned settings) across the binary swap. Credentials and
+    # device identity live under %ProgramData%\PathVeer and are never touched.
+    $serviceConfigBackup = $null
+    $liveServiceDir = Join-Path $InstallRoot 'Service'
+    $liveConfig = Join-Path $liveServiceDir 'appsettings.json'
+    if (Test-Path $liveConfig) {
+        $serviceConfigBackup = Join-Path $StagingDir 'appsettings.preserved.json'
+        Copy-Item $liveConfig $serviceConfigBackup -Force
+    }
+
     foreach ($component in @('Service', 'Cli', 'Tray')) {
         $staged = Join-Path $StagingDir $component
         $live   = Join-Path $InstallRoot $component
@@ -270,6 +281,12 @@ function Install-Payload {
         }
 
         Move-Item $staged $live
+    }
+
+    # Restore preserved configuration over the freshly installed service config.
+    if ($serviceConfigBackup -and (Test-Path $serviceConfigBackup)) {
+        $newConfig = Join-Path $InstallRoot 'Service\appsettings.json'
+        Copy-Item $serviceConfigBackup $newConfig -Force
     }
 
     Remove-Item $StagingDir -Recurse -Force -ErrorAction SilentlyContinue

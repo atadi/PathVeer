@@ -50,7 +50,7 @@ if (-not [string]::IsNullOrWhiteSpace($ToolPath)) {
 }
 
 # Collect every signtool.exe under the Windows 10 SDK bin tree, grouped by RID.
-$kitsRoot = Join-Path $env:ProgramFiles(x86) 'Windows Kits\10\bin'
+$kitsRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
 $signtools = @()
 if (Test-Path -LiteralPath $kitsRoot) {
     $signtools = @(Get-ChildItem -Path $kitsRoot -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |

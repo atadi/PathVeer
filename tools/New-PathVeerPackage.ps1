@@ -153,12 +153,17 @@ function New-HashManifest {
 
     $lines = New-Object System.Collections.Generic.List[string]
 
+    # Windows PowerShell 5.1 (.NET Framework) does not provide
+    # [System.IO.Path]::GetRelativePath. Derive the relative path in a
+    # normalization-agnostic way that works on both PS 5.1 and PS 7.
+    $rootUri = New-Object System.Uri(($canonicalRoot.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar))
+
     Get-ChildItem -Path $canonicalRoot -Recurse -File |
         Sort-Object FullName |
         ForEach-Object {
-            $relative = [System.IO.Path]::GetRelativePath(
-                $canonicalRoot,
-                [System.IO.Path]::GetFullPath($_.FullName))
+            $fileUri = New-Object System.Uri([System.IO.Path]::GetFullPath($_.FullName))
+            $relativeUri = $rootUri.MakeRelativeUri($fileUri)
+            $relative = [System.Uri]::UnescapeDataString($relativeUri.ToString()).Replace('/', [System.IO.Path]::DirectorySeparatorChar)
 
             # Fail closed on any entry that is not safely package-root-relative.
             # The manifest is the integrity source of truth for the installer; a
