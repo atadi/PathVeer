@@ -22,8 +22,9 @@ header and README for the exact deployment order of operations.
 - **Purpose:** browser-facing dev proxy for `dev.pathveer.com`, behind
   Cloudflare Access. Lets a developer's browser reach the Daytona dev preview
   of PathVeer Cloud.
-- **Source of truth while un-consolidated:** `C:\codespace\PathVeer.DevProxy`
-  (kept intact; this directory is the version-controlled copy).
+- **Canonical location (since Phase 1B/1C):** this directory. The former
+  standalone working copy `C:\codespace\PathVeer.DevProxy` was retired after
+  byte-verification; make all changes here.
 - **Stack:** TypeScript, `npm` (package-lock.json), Vitest, Wrangler 4.
 - **Tests:** `npm install && npx vitest run` (see `test/`).
 - **Typecheck:** `npx tsc --noEmit -p tsconfig.json` (tests: `tsconfig.test.json`).
@@ -41,7 +42,9 @@ header and README for the exact deployment order of operations.
   missing. The Windows Service authenticates with the existing one-time
   enrollment code (enroll) and device bearer credential (heartbeat) — this
   Worker never adds, replaces, or weakens device authentication.
-- **Source of truth while un-consolidated:** `C:\codespace\PathVeer.DevDeviceProxy`.
+- **Canonical location (since Phase 1B/1C):** this directory. The former
+  standalone working copy `C:\codespace\PathVeer.DevDeviceProxy` was retired
+  after byte-verification; make all changes here.
 - **Stack:** TypeScript, `pnpm` (pnpm-lock.yaml), Vitest, Wrangler 4.
 - **Tests:** `pnpm install && pnpm exec vitest run` (`src/_test/` and `scripts/*.test.ts`).
 - **Typecheck:** `pnpm exec tsc --noEmit -p tsconfig.json`.
@@ -53,13 +56,18 @@ header and README for the exact deployment order of operations.
 
 | Secret | Consumer | Provisioning |
 |---|---|---|
-| `DAYTONA_PREVIEW_TOKEN` | both Workers | `wrangler secret put DAYTONA_PREVIEW_TOKEN` (required; deploy refuses without it) |
+| `DAYTONA_PREVIEW_TOKEN` (+ `_GREEN` variant) | both Workers | `wrangler secret put DAYTONA_PREVIEW_TOKEN` (required; deploy refuses without it) |
 
 Local-only credential files (never committed; see `.gitignore`):
 
 - `workers/dev-proxy/cf_env.txt` — a single Cloudflare API token line, read by
-  `preflight_cloudflare.mjs` (upstream check before deploying). Create it
-  locally if you use that script.
+  `preflight_cloudflare.mjs` (upstream check before deploying). Preferred:
+  set the `CLOUDFLARE_API_TOKEN` environment variable instead. The retained
+  local copy lives at `%USERPROFILE%\.pathveer\cf_env.txt` (user-only ACL),
+  which the script reads as a fallback. NOTE: as of 2026-12-02 the retained
+  token returns `401 Invalid API Token` from `/user/tokens/verify` — it is
+  expired/revoked; obtain and provision a fresh token before using preflight
+  (rotation requires separate authorization).
 - `scripts/credential-helpers.ts` in both Workers resolves the token from
   local deployment state; it never logs or returns token values.
 
@@ -75,6 +83,8 @@ Local-only credential files (never committed; see `.gitignore`):
 
 ## Consolidation note
 
-These Workers were consolidated from standalone directories in Phase 1B
-(see `PathVeer-Phase0-Audit.md`, §D). The original directories remain on disk
-as the operator's working copies until the team decides to retire them.
+These Workers were consolidated from standalone directories in Phase 1B and
+made canonical in Phase 1C (see `PathVeer-Phase0-Audit.md`, §D). The original
+standalone directories and their dated backups were retired in Phase 1C after
+byte-verification against these committed copies (all active content was
+identical; backups contained only superseded pre-cutover versions).

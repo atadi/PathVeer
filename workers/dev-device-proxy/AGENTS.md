@@ -1,6 +1,6 @@
 # PathVeer Device API Worker - AI Agent Handoff
 
-Source directory (consolidated Phase 1B from `C:\codespace\PathVeer.DevDeviceProxy`): `workers/dev-device-proxy` in the PathVeer repository
+Canonical location: `workers/dev-device-proxy` in the PathVeer repository (consolidated Phase 1B; original standalone copy `C:\codespace\PathVeer.DevDeviceProxy` retired in Phase 1C after byte-verification)
 
 This document is the version-controlled reference for the Device API Worker's local `AGENTS.md`.
 

@@ -1,6 +1,6 @@
 # PathVeer Browser Worker - AI Agent Handoff
 
-Source directory (consolidated Phase 1B from `C:\codespace\PathVeer.DevProxy`): `workers/dev-proxy` in the PathVeer repository
+Canonical location: `workers/dev-proxy` in the PathVeer repository (consolidated Phase 1B; original standalone copy `C:\codespace\PathVeer.DevProxy` retired in Phase 1C after byte-verification)
 
 This document is the version-controlled reference for the Browser Worker's local `AGENTS.md`.
 
