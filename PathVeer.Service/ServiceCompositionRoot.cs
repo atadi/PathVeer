@@ -66,7 +66,11 @@ public static class ServiceCompositionRoot
             client.Timeout = TimeSpan.FromSeconds(30);
             client.DefaultRequestHeaders.UserAgent.ParseAdd(
                 ProductIdentity.UserAgent);
-        });
+        })
+        .ConfigurePrimaryHttpMessageHandler(serviceProvider =>
+            serviceProvider.GetRequiredService<
+                UpstreamProxyTransportPolicy>()
+            .CreateHandler());
         services.AddSingleton<ICountryPrefixSource>(
             serviceProvider =>
                 serviceProvider.GetRequiredService<
@@ -121,12 +125,34 @@ public static class ServiceCompositionRoot
         PrefixUpdateCheckOptions.Validate(prefixUpdateCheckOptions);
         services.AddSingleton(prefixUpdateCheckOptions);
 
+        // Explicit upstream proxy policy for PathVeer's own outbound HTTP
+        // clients (prefix downloads, prefix update checks, Cloud
+        // enrollment/heartbeat). Absent configuration means System mode —
+        // the exact pre-existing behavior. Invalid configuration fails
+        // fast at host startup, like every other validated option.
+        UpstreamProxyOptions upstreamProxyOptions = new();
+        configuration.GetSection(
+            "UpstreamProxy").Bind(upstreamProxyOptions);
+        UpstreamProxyOptions.Validate(upstreamProxyOptions);
+        services.AddSingleton(upstreamProxyOptions);
+        services.AddSingleton<UpstreamProxyTransportPolicy>(
+            serviceProvider =>
+                new UpstreamProxyTransportPolicy(
+                    serviceProvider.GetRequiredService<
+                        UpstreamProxyOptions>(),
+                    serviceProvider.GetService<
+                        ILogger<UpstreamProxyTransportPolicy>>()));
+
         services.AddHttpClient("prefix-update-check", client =>
         {
             client.Timeout = TimeSpan.FromSeconds(30);
             client.DefaultRequestHeaders.UserAgent.ParseAdd(
                 ProductIdentity.UserAgent);
-        });
+        })
+        .ConfigurePrimaryHttpMessageHandler(serviceProvider =>
+            serviceProvider.GetRequiredService<
+                UpstreamProxyTransportPolicy>()
+            .CreateHandler());
         services.AddSingleton(
             serviceProvider =>
                 new CountryPrefixUpdateChecker(
@@ -539,13 +565,12 @@ public static class ServiceCompositionRoot
         });
 
         services.AddHttpClient("pathveer-cloud")
-            .ConfigurePrimaryHttpMessageHandler(() =>
-                new HttpClientHandler
-                {
-                    // Never follow redirects: the Bearer device credential
-                    // must not be forwarded to a redirected host.
-                    AllowAutoRedirect = false
-                });
+            .ConfigurePrimaryHttpMessageHandler(serviceProvider =>
+                serviceProvider.GetRequiredService<
+                    UpstreamProxyTransportPolicy>()
+                // Never follow redirects: the Bearer device credential
+                // must not be forwarded to a redirected host.
+                .CreateHandler(allowAutoRedirect: false));
         services.AddSingleton(serviceProvider =>
         {
             CloudOptions opts = serviceProvider.GetRequiredService<CloudOptions>();

@@ -21,6 +21,7 @@
     <ProjectReference Include="..\PathVeer.Service\PathVeer.Service.csproj" />
     <ProjectReference Include="..\PathVeer.Core\PathVeer.Core.csproj" />
     <ProjectReference Include="..\PathVeer.TestSupport\PathVeer.TestSupport.csproj" />
+    <ProjectReference Include="..\PathVeer.Testing\PathVeer.Testing.csproj" />
   </ItemGroup>
 
 </Project>

@@ -2,6 +2,7 @@ using PathVeer.Core;
 using PathVeer.Core.Configuration;
 using PathVeer.Core.Installer;
 using PathVeer.Core.Ipc;
+using PathVeer.Core.Networking;
 using PathVeer.Core.ServiceLifecycle;
 using PathVeer.Core.Update;
 using PathVeer.Core.Updates;
@@ -795,10 +796,17 @@ finally
         }
     }
 
-    // Shared, lazily-created HTTP client for update download.
+    // Shared, lazily-created HTTP client for update download. The handler
+    // follows the PATHVEER_UPSTREAM_PROXY_* environment policy (System mode
+    // when unset or invalid — the exact behavior before the policy existed).
     private static HttpClient? _updateHttpClient;
     private static HttpClient UpdateHttpClient =>
-        _updateHttpClient ??= new HttpClient { Timeout = TimeSpan.FromMinutes(15) };
+        _updateHttpClient ??= new HttpClient(
+            UpstreamProxyTransport.CreateHandler(
+                UpstreamProxyOptions.FromEnvironment()))
+        {
+            Timeout = TimeSpan.FromMinutes(15)
+        };
 
     private static ReleaseSignatureVerifier BuildReleaseVerifier()
     {
