@@ -1,0 +1,23 @@
+{
+  "name": "pathveer-dev-proxy",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Cloudflare Worker that fronts the Daytona PRIVATE preview for dev.pathveer.com behind Cloudflare Access. Development only.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261014.1",
+    "@types/node": "^26.6.5",
+    "typescript": "^5.9.3",
+    "vitest": "^4.0.0",
+    "wrangler": "^4.124.0"
+  },
+  "dependencies": {
+    "@daytonaio/sdk": "0.224.0"
+  }
+}

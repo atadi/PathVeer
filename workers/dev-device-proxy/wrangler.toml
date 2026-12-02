@@ -1,0 +1,65 @@
+# PathVeer Dedicated Device API Worker — Development Only
+#
+# This Worker fronts the Daytona PRIVATE preview for the Windows
+# PathVeer service's enrollment + heartbeat endpoints, WITHOUT
+# interactive Cloudflare Access authentication.
+#
+#   Windows Service  -> devices.dev.pathveer.com -> this Worker -> Daytona -> PathVeer Cloud API
+#
+# This Worker is DEVELOPMENT ONLY.
+#
+# FAIL-CLOSED DEPLOYMENT PROFILE:
+# - No routes and no custom_domain in the initial profile.
+# - `workers_dev` is disabled. `preview_urls` is disabled.
+# - No [env.production] or [env.staging] blocks.
+# - The Daytona preview token is NOT stored here. It is provisioned with:
+#       wrangler secret put DAYTONA_PREVIEW_TOKEN
+# - `DAYTONA_PREVIEW_TOKEN` is declared as a required secret (no value inline).
+#
+# THIS FILE IS INTENTIONALLY FREE OF TOKEN VALUES.
+
+name = "pathveer-dev-device-api"
+main = "src/index.ts"
+compatibility_date = "2025-10-08"
+compatibility_flags = ["nodejs_compat"]
+
+# PUBLIC SURFACE — DEV ONLY
+# - workers.dev is disabled.
+# - Version/Preview URLs are disabled.
+# - No routes are declared. The device API hostname is added manually after
+#   deployment + verification (see README.md for exact steps).
+workers_dev = false
+preview_urls = false
+
+# NO ROUTES in this profile. Do NOT add `routes` or `custom_domain` here.
+# The hostname is provisioned manually via the Cloudflare dashboard.
+
+# Explicit upstream selection (Blue by default). Change to Green only during an
+# authorized, coordinated cutover with the matching preview token.
+[vars]
+UPSTREAM_ORIGIN = "https://3000-3cf2432b-d54c-4bec-985a-8fa3074459a7.daytonaproxy01.eu"
+
+# DECLARE REQUIRED SECRETS (names only, no values).
+# Wrangler will refuse to deploy unless these are set on the Worker.
+[secrets]
+required = ["DAYTONA_PREVIEW_TOKEN"]
+
+# Cloudflare native rate limiting bindings (GA since 2025-09-19).
+# Use [[ratelimits]] (not [[ratelimit]]) and [ratelimits.simple] for nested config.
+# Two separate bindings, one per endpoint, with separate namespace_ids.
+# Values are configured at deploy time via wrangler secret or dashboard.
+# FAIL-CLOSED: if a binding is missing, the worker returns 500 and refuses
+# to proxy (no in-memory fallback).
+[[ratelimits]]
+name = "ENROLL_RATE_LIMITER"
+namespace_id = "1001"
+[ratelimits.simple]
+limit = 120
+period = 60
+
+[[ratelimits]]
+name = "HEARTBEAT_RATE_LIMITER"
+namespace_id = "1002"
+[ratelimits.simple]
+limit = 600
+period = 60

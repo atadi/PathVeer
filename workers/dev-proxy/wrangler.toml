@@ -1,0 +1,80 @@
+# PathVeer Dev Proxy — DEVELOPMENT ONLY
+#
+# Fronts the Daytona PRIVATE preview for dev.pathveer.com behind Cloudflare
+# Access. Deliberately isolated from the PathVeer Cloud Staging/Production
+# Workers: no shared routes, no shared bindings, no shared secrets.
+#
+# NOTHING here references app.pathveer.com (Production) or
+# pathveer-cloud-staging (Staging). This Worker serves dev.pathveer.com only.
+
+# ---------------------------------------------------------------------------
+# FAIL-CLOSED INITIAL DEPLOYMENT PROFILE
+# ---------------------------------------------------------------------------
+# This profile intentionally declares NO routes and NO custom_domain. The first
+# `wrangler deploy` therefore creates a Worker with NO publicly routable
+# hostname. That is deliberate: Worker-level Cloudflare Access must be attached
+# BEFORE any hostname exists, and a `worker_id` only becomes available AFTER
+# the first deploy. Deploying without routes means nothing is exposed in that
+# window.
+#
+# Order of operations (see README.md):
+#   1. wrangler deploy                     (this config — no public route)
+#   2. capture worker_id from the deploy output
+#   3. attach Worker-level Access (type: "worker", All traffic)
+#   4. add the dev.pathveer.com route and redeploy
+#
+# DO NOT restore `routes` until step 3 is complete and verified.
+
+name = "pathveer-dev-proxy"
+main = "src/index.ts"
+compatibility_date = "2025-10-08"
+compatibility_flags = ["nodejs_compat"]
+
+# ---------------------------------------------------------------------------
+# PUBLIC SURFACE — ALL DISABLED
+# ---------------------------------------------------------------------------
+# workers.dev subdomain is disabled. That alone does NOT disable Version/
+# Preview URLs, so `preview_urls` is set explicitly below rather than relying
+# on an inherited default.
+# ---------------------------------------------------------------------------
+workers_dev = false
+
+# Version URLs / Preview URLs: explicitly disabled.
+# Verified Wrangler syntax for >= 3.91.0 (installed: 4.151.0, which also
+# defaults this to false). Set explicitly so the intent survives any future
+# default change and any pre-existing account-level setting. Disabling this
+# blocks routing to <version-prefix>-<worker-name>.workers.dev.
+preview_urls = false
+
+# ---------------------------------------------------------------------------
+# NO ROUTES in the initial profile. The dev hostname is added ONLY after
+# Worker-level Access is attached and verified:
+#
+#   routes = [
+#     { pattern = "dev.pathveer.com", custom_domain = true },
+#   ]
+#
+# There is intentionally no [env.production] block and no staging bindings, so
+# this Worker cannot be deployed to Production by accident and cannot touch
+# pathveer-cloud-staging.
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# The Daytona preview token is NOT stored here. Provision it with:
+#   wrangler secret put DAYTONA_PREVIEW_TOKEN
+# It is read at runtime via env.DAYTONA_PREVIEW_TOKEN and is never sent to
+# the client. No real value belongs in this file or in git.
+# ---------------------------------------------------------------------------
+
+# Explicit upstream selection (Blue by default). Change to Green only during an
+# authorized, coordinated cutover with the matching preview token.
+[vars]
+UPSTREAM_ORIGIN = "https://3000-3cf2432b-d54c-4bec-985a-8fa3074459a7.daytonaproxy01.eu"
+
+[observability]
+enabled = true
+
+# Declare required secrets WITHOUT values. Wrangler will REFUSE to deploy if
+# DAYTONA_PREVIEW_TOKEN is not set on the Worker (fail-closed at deploy time).
+[secrets]
+required = ["DAYTONA_PREVIEW_TOKEN"]

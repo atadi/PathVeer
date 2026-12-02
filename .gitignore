@@ -62,6 +62,15 @@ graphify-out/
 TestResults/
 .worktrees/
 
+# --- Development Cloudflare workers (workers/) ------------------------------
+# Worker-local dependency installs, Wrangler local state, and generated
+# dry-run bundles are never committed.
+workers/*/node_modules/
+workers/*/.wrangler/
+workers/*/.dryrun*/
+# Local Cloudflare credential files (contain live API tokens; NEVER commit).
+workers/dev-proxy/cf_env.txt
+
 # --- Development self-signed Authenticode artifacts (NEVER commit) ----------
 # Private-key containers and dev root/leaf exports must stay local to the
 # signing workstation. The dev root is also git-ignored even as a public .cer
