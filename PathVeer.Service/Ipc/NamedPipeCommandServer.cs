@@ -7,6 +7,7 @@ using PathVeer.Core.CustomRoutes;
 using PathVeer.Core.Diagnostics;
 using PathVeer.Core.Ipc;
 using PathVeer.Core.Networking;
+using PathVeer.Core.Prefixes;
 using PathVeer.Core.Routing;
 using PathVeer.Core.Runtime;
 using PathVeer.Core.Vpn;
@@ -36,6 +37,7 @@ public class NamedPipeCommandServer
     private readonly CloudCommandHandler _cloud;
     private readonly UpstreamProxyTransportPolicy
         _upstreamProxyPolicy;
+    private readonly CountryPrefixStore _countryPrefixStore;
     private readonly ILogger<NamedPipeCommandServer> _logger;
 
     public NamedPipeCommandServer(
@@ -53,6 +55,7 @@ public class NamedPipeCommandServer
         SupportBundleCommandHandler supportBundleHandler,
         CloudCommandHandler cloud,
         UpstreamProxyTransportPolicy upstreamProxyPolicy,
+        CountryPrefixStore countryPrefixStore,
         ILogger<NamedPipeCommandServer> logger)
     {
         _controller = controller;
@@ -69,6 +72,7 @@ public class NamedPipeCommandServer
         _supportBundleHandler = supportBundleHandler;
         _cloud = cloud;
         _upstreamProxyPolicy = upstreamProxyPolicy;
+        _countryPrefixStore = countryPrefixStore;
         _logger = logger;
     }
 
@@ -504,6 +508,9 @@ public class NamedPipeCommandServer
             PathVeerCommand.CloudReset =>
                 _cloud.ResetAsync(cancellationToken),
 
+            PathVeerCommand.DirectTargetsExport =>
+                DirectTargetsExportAsync(cancellationToken),
+
             _ => Task.FromResult(
                 Failure(
                     "UNSUPPORTED_COMMAND",
@@ -690,6 +697,67 @@ public class NamedPipeCommandServer
             // Tray must defer, never guess).
             UpstreamProxy =
                 _upstreamProxyPolicy.DescribeStatus()
+        };
+    }
+
+    private async Task<ServiceResponse> DirectTargetsExportAsync(
+        CancellationToken cancellationToken)
+    {
+        // Active direct country: authoritative desired configuration,
+        // with the same conservative IR fallback the routing policy uses.
+        DirectCountryCode country;
+
+        try
+        {
+            country =
+                (await _configurationService.GetAsync(cancellationToken))
+                .DirectCountryCode
+                ?? DirectCountryCode.IR;
+        }
+        catch (DesiredConfigurationException)
+        {
+            country = DirectCountryCode.IR;
+        }
+
+        if (!_countryPrefixStore.HasPrefixes(country))
+        {
+            return Failure(
+                "PREFIX_DATA_UNAVAILABLE",
+                $"No prefix data is available for country {country.Code}. " +
+                "Run a prefix update first " +
+                "(PathVeer.Cli update) and try again.");
+        }
+
+        IReadOnlyList<string> prefixes =
+            await _countryPrefixStore.LoadPrefixesAsync(
+                country,
+                cancellationToken);
+
+        if (prefixes.Count == 0)
+        {
+            return Failure(
+                "PREFIX_DATA_UNAVAILABLE",
+                $"The prefix dataset for country {country.Code} exists " +
+                "but is empty or unreadable. Run a prefix update first " +
+                "(PathVeer.Cli update) and try again.");
+        }
+
+        IReadOnlyList<CustomRouteEntry> customRoutes =
+            await _customRoutes.ListEntriesAsync(cancellationToken);
+
+        return new ServiceResponse
+        {
+            Success = true,
+            Message =
+                $"Retrieved {prefixes.Count} country prefix(es) for " +
+                $"{country.Code} and {customRoutes.Count} custom " +
+                "route(s).",
+            DirectTargets = new DirectTargetsSnapshot
+            {
+                CountryCode = country.Code,
+                CountryPrefixes = prefixes,
+                CustomRoutes = customRoutes
+            }
         };
     }
 

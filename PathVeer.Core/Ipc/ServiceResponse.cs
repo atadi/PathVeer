@@ -10,7 +10,6 @@ using PathVeer.Core.Observability;
 using PathVeer.Core.Prefixes;
 using PathVeer.Core.Cloud;
 using PathVeer.Core.Networking;
-
 namespace PathVeer.Core.Ipc;
 
 public sealed record ServiceResponse
@@ -77,6 +76,14 @@ public sealed record ServiceResponse
     /// network operations rather than guessing.
     /// </summary>
     public UpstreamProxyConnectivityStatus? UpstreamProxy { get; init; }
+
+    /// <summary>
+    /// Authoritative snapshot of the destinations PathVeer currently
+    /// routes through the direct (ISP) path (country prefixes + custom
+    /// routes), for Proxifier-compatible direct-target exports
+    /// (Phase 3C). Null on unrelated responses and on export failures.
+    /// </summary>
+    public DirectTargetsSnapshot? DirectTargets { get; init; }
 
     /// <summary>
     /// When a country-set command also triggered a prefix refresh, reports

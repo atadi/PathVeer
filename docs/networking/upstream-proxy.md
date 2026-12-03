@@ -134,3 +134,61 @@ apply.
 - Runtime verification with a live v2rayN instance is a Phase 3 manual
   step (this phase verified against controlled local HTTP/SOCKS5
   fixtures).
+
+## Proxifier direct-target export (Phase 3C)
+
+For Proxifier users, the CLI can export every destination PathVeer
+currently routes through the direct (ISP) path in **Proxifier v4 Target
+Hosts syntax**:
+
+```text
+PathVeer.Cli.exe proxies export
+PathVeer.Cli.exe proxies export --format proxifier C:\proxifier\iran-direct.txt
+```
+
+- The Service is the authoritative source: the command requests a
+  read-only snapshot over IPC (active country prefixes + configured
+  custom routes). If the Service is unreachable or prefix data is
+  missing, the command fails with an actionable error and never writes a
+  partial or empty file.
+- Custom-route **hostnames** are included when **enabled**; disabled
+  routes are excluded. A configured hostname whose DNS resolution
+  currently fails is still emitted — it is a valid configured target;
+  Proxifier will resolve it at connection time.
+- Duplicates are removed; ordering is deterministic (custom hostnames,
+  custom IPs, custom CIDRs — each sorted — then the country prefixes in
+  the Service's canonical numeric CIDR order).
+- An empty custom-route list is normal (country prefixes only).
+
+**Using the export in Proxifier (manual, by design):**
+
+1. Proxifier → Profile → Proxification Rules → Add.
+2. Name it (e.g. `PathVeer Direct`), paste the export into **Target
+   hosts**, leave Applications empty, set Action = **Direct**.
+3. Position the rule **above** the default SOCKS5 rule (rules are
+   evaluated top-down; the special Default rule cannot move but always
+   applies last).
+4. Apply.
+
+Syntax (verified against https://www.proxifier.com/docs/win-v4/rules.html):
+Target hosts accept hostnames with `*`/`?` wildcards, IPv4/IPv6
+addresses, IPv4 **CIDR notation** (e.g. `2.144.0.0/14`), and minus-sign
+ranges, separated by semicolons — the export uses plain CIDRs and
+hostnames only.
+
+DNS behavior: with Proxifier's *Resolve names through proxy* enabled,
+hostname targets are resolved remotely by the proxy; IP/CIDR targets
+never involve DNS. PathVeer's own DNS handling (custom-route DNS cache)
+is unaffected.
+
+Limitations:
+
+- The export is a **snapshot** — regenerate it after prefix updates or
+  custom-route changes (`PathVeer.Cli update`, custom-route edits).
+- This controls **third-party application routing** through Proxifier; it
+  is separate from PathVeer's own outbound proxy configuration
+  (`UpstreamProxy`, above), which governs only PathVeer's own requests.
+- No automatic synchronization or Proxifier profile modification is
+  performed by PathVeer.
+- Live paste-into-Proxifier verification on a host running Proxifier has
+  not been performed; the syntax is documented-verified only.

@@ -343,6 +343,7 @@ public sealed class NamedPipeCommandServerExceptionBoundaryTests
             null!, // CloudCommandHandler (unused by these tests)
             UpstreamProxyTransportPolicy.CreateValid(
                 new UpstreamProxyOptions()),
+            new CountryPrefixStore(Path.GetTempPath()),
             NullLogger<NamedPipeCommandServer>.Instance);
 
     private OpenVpnEndpointProvider BuildVpnProvider() =>

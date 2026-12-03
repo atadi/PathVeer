@@ -49,6 +49,11 @@ string commandText = args.Length == 0
             new PathVeerServiceClient());
     }
 
+    if (commandText == "proxies")
+    {
+        return await ProxiesCliRunner.RunAsync(args.Skip(1).ToArray());
+    }
+
     if (commandText == "prefix-update")
     {
         return await PrefixUpdateCliRunner.RunAsync(
@@ -91,7 +96,7 @@ if (!TryParseCommand(
 {
     Console.Error.WriteLine(
         "Usage: PathVeer.Cli " +
-        "[update|enable|disable|repair|status|vpn-endpoints|diagnostics|config|get-config|set-enabled|set-profile|runtime-plan|snapshot|prefix-update|custom-routes|doctor|plan|profile|support-bundle|country]");
+        "[update|enable|disable|repair|status|vpn-endpoints|diagnostics|config|get-config|set-enabled|set-profile|runtime-plan|snapshot|prefix-update|custom-routes|proxies|doctor|plan|profile|support-bundle|country]");
 
     return 6;
 }

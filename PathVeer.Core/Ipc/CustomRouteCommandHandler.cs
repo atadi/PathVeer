@@ -35,6 +35,16 @@ public sealed class CustomRouteCommandHandler
         };
     }
 
+    /// <summary>
+    /// Raw configured custom-route entries (all, enabled and disabled),
+    /// for Service-side snapshot assembly (e.g. the direct-targets
+    /// export). The authoritative source remains the Service.
+    /// </summary>
+    public async Task<IReadOnlyList<CustomRouteEntry>>
+        ListEntriesAsync(
+            CancellationToken cancellationToken = default) =>
+            await _service.GetAllAsync(cancellationToken);
+
     public async Task<ServiceResponse> AddAsync(
         CustomRouteEntryType type,
         string? value,

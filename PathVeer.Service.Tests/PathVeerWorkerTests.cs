@@ -457,6 +457,7 @@ public sealed class IranDirectWorkerTests : IDisposable
                 null!, // CloudCommandHandler
                 UpstreamProxyTransportPolicy.CreateValid(
                     new UpstreamProxyOptions()),
+                new CountryPrefixStore(Path.GetTempPath()),
                 NullLogger<NamedPipeCommandServer>.Instance)
         {
         }

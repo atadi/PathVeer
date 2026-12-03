@@ -31,5 +31,6 @@ public enum PathVeerCommand
     SupportBundleExport,
     CloudEnroll,
     CloudStatus,
-    CloudReset
+    CloudReset,
+    DirectTargetsExport
 }
