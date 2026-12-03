@@ -1,4 +1,4 @@
-# Upstream Proxy Support (Phase 2)
+# Upstream Proxy Support (Phase 2, extended by Phase 3B)
 
 PathVeer's **own outbound HTTP(S) clients** can be routed through an explicit
 HTTP or SOCKS5 proxy — for example a local v2rayN listener at
@@ -58,27 +58,42 @@ swaps):
   `socks5` (alias `Socks5Proxy`, `socks`).
 - `Host` must be a hostname or IP without a scheme; `Port` must be 1–65535.
   Both are required for `http`/`socks5` and ignored otherwise.
-- Invalid configuration fails service startup (fail-fast, like the other
-  validated options). Diagnostics log the selected mode and endpoint —
+- Invalid configuration **does not prevent Service startup** (Phase 3B):
+  the Service binds and validates the section at composition time; if the
+  configuration cannot be parsed or fails validation, the Service still
+  starts with routing, IPC, CLI, and Tray fully operational, while every
+  affected outbound request fails with an actionable error naming the
+  defect and the fix — **no direct or system fallback** (the affected
+  requests stay blocked until the configuration is corrected and the
+  Service restarted). The invalid state is also observable over IPC
+  (see below). Diagnostics log the selected mode and endpoint —
   never credentials, because plaintext proxy credentials are not stored in
   configuration files (authenticated proxies are not supported yet).
 - Changes take effect on service restart.
 
-## Tray configuration (environment variables)
+## Tray configuration (canonical: IPC; Phase 3B)
 
-The Tray (per-user) reads the same policy from the user environment,
-matching its existing `PATHVEER_*` conventions:
+The Tray no longer reads proxy configuration from environment variables in
+production. The **Service owns the configuration** and exposes the
+effective, non-sensitive policy (mode, host, port, validation status) over
+the existing named-pipe `GetConfiguration` IPC contract
+(`ServiceResponse.UpstreamProxy`).
 
-```text
-PATHVEER_UPSTREAM_PROXY_MODE=socks5
-PATHVEER_UPSTREAM_PROXY_HOST=127.0.0.1
-PATHVEER_UPSTREAM_PROXY_PORT=10808
-```
+Tray behavior:
 
-Unset variables mean `system` (legacy behavior). **Invalid values degrade
-to `system` instead of failing the Tray** — the Tray must never crash over
-proxy configuration. The Tray applies the policy when it constructs its
-update HTTP client (per Tray start).
+- Before any outbound update operation, the Tray queries the policy over
+  IPC and builds/refreshes its HTTP transport from it. The transport is
+  rebuilt whenever the policy descriptor changes, so a stale handler never
+  outlives a configuration change.
+- **IPC unavailable** (Service down, older Service version without the
+  field, or a failed query): the Tray **defers** the operation with an
+  actionable message. It performs **no network attempt** and never falls
+  back to direct or system connectivity.
+- **Invalid Service configuration** reported over IPC: the Tray defers
+  with the validation error and the fix in the message.
+- The former `PATHVEER_UPSTREAM_PROXY_*` environment-variable surface is a
+  **test-only** reader (`UpstreamProxyOptions.FromEnvironment`); no
+  production code path uses it.
 
 ## Windows Service / LocalSystem considerations
 

@@ -143,6 +143,14 @@ public sealed class UpstreamProxyOptions
     /// Callers that prefer fail-fast validation should bind their own
     /// configuration section and call <see cref="Validate"/> instead.
     /// </summary>
+    /// <remarks>
+    /// <b>Test-only surface.</b> Since Phase 3B no production host reads
+    /// proxy configuration from environment variables: the Windows
+    /// Service owns the configuration (appsettings.json) and the Tray
+    /// consumes it over IPC. This reader exists so the transport can be
+    /// exercised in tests and is deliberately NOT wired into any
+    /// production code path.
+    /// </remarks>
     public static UpstreamProxyOptions FromEnvironment()
     {
         string? modeRaw =

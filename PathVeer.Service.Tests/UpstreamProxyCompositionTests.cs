@@ -221,16 +221,29 @@ public sealed class UpstreamProxyCompositionTests : IDisposable
     }
 
     [Fact]
-    public void InvalidProxyConfiguration_FailsComposition()
+    public async Task InvalidProxyConfiguration_CompositionSucceeds_AndRequestsAreBlocked()
     {
-        Assert.Throws<InvalidOperationException>(
-            () => _ = BuildProvider(
-                new Dictionary<string, string?>
-                {
-                    ["UpstreamProxy:Mode"] = "HttpProxy",
-                    ["UpstreamProxy:Host"] = "127.0.0.1",
-                    ["UpstreamProxy:Port"] = "0"
-                }));
+        // Phase 3B: invalid configuration no longer fails composition —
+        // the Service stays up and affected requests are blocked with
+        // actionable diagnostics (see UpstreamProxyFailureIsolationTests).
+        using ServiceProvider provider = BuildProvider(
+            new Dictionary<string, string?>
+            {
+                ["UpstreamProxy:Mode"] = "HttpProxy",
+                ["UpstreamProxy:Host"] = "127.0.0.1",
+                ["UpstreamProxy:Port"] = "0"
+            });
+
+        UpstreamProxyTransportPolicy policy =
+            provider.GetRequiredService<UpstreamProxyTransportPolicy>();
+
+        Assert.False(policy.IsValid);
+
+        using HttpMessageHandler handler = policy.CreateHandler();
+        using HttpClient client = new(handler);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => client.GetAsync("https://cloud.pathveer.invalid/"));
     }
 
     [Fact]
@@ -247,11 +260,13 @@ public sealed class UpstreamProxyCompositionTests : IDisposable
         UpstreamProxyTransportPolicy policy =
             provider.GetRequiredService<UpstreamProxyTransportPolicy>();
 
-        Assert.Equal(
-            UpstreamProxyMode.Socks5Proxy,
-            policy.Options.Mode);
-        Assert.Equal("127.0.0.1", policy.Options.Host);
-        Assert.Equal(10808, policy.Options.Port);
+        UpstreamProxyOptions options = policy.Options
+            ?? throw new InvalidOperationException(
+                "Expected a valid policy with parsed options.");
+
+        Assert.Equal(UpstreamProxyMode.Socks5Proxy, options.Mode);
+        Assert.Equal("127.0.0.1", options.Host);
+        Assert.Equal(10808, options.Port);
 
         using HttpMessageHandler handler = policy.CreateHandler();
         Assert.IsNotType<HttpClientHandler>(handler);

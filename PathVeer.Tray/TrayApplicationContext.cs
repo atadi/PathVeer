@@ -675,6 +675,17 @@ finally
 
         try
         {
+            // The Service owns the connectivity configuration (single
+            // authority). Resolve the authoritative policy through IPC
+            // BEFORE any outbound operation; defer the check when the
+            // configuration is unavailable or invalid — never fall back
+            // to a direct or system connection.
+            var updateHttp = await ResolveUpdateHttpClientAsync();
+            if (updateHttp is null)
+            {
+                return;
+            }
+
             var source = TrayUpdateSourceFactory.Resolve();
             if (source is null)
             {
@@ -706,7 +717,7 @@ finally
                     MessageBoxIcon.Question);
                 if (offer == DialogResult.Yes)
                 {
-                    await ApplyAppUpdateAsync(result.Manifest, result.Manifest.Version);
+                    await ApplyAppUpdateAsync(updateHttp, result.Manifest, result.Manifest.Version);
                 }
                 return;
             }
@@ -734,7 +745,10 @@ finally
         }
     }
 
-    private async Task ApplyAppUpdateAsync(ReleaseManifest manifest, string version)
+    private async Task ApplyAppUpdateAsync(
+        HttpClient updateHttp,
+        ReleaseManifest manifest,
+        string version)
     {
         // Non-fatal: an update failure must never affect routing or crash the Tray.
         try
@@ -743,7 +757,7 @@ finally
 
             var staging = new UpdateStagingPaths();
             var verifier = ProductionSigningPolicy.CreateInstallerVerifier();
-            var coordinator = new UpdateApplyCoordinator(UpdateHttpClient, staging, verifier);
+            var coordinator = new UpdateApplyCoordinator(updateHttp, staging, verifier);
 
             var progress = new Progress<long>(_ => { });
 
@@ -796,17 +810,99 @@ finally
         }
     }
 
-    // Shared, lazily-created HTTP client for update download. The handler
-    // follows the PATHVEER_UPSTREAM_PROXY_* environment policy (System mode
-    // when unset or invalid — the exact behavior before the policy existed).
+    // Outbound update transport. The handler follows the Service-owned
+    // UpstreamProxy policy retrieved over IPC (single configuration
+    // authority). The cached client is rebuilt whenever the effective
+    // policy descriptor changes, so a configuration change never leaves a
+    // stale handler in place.
     private static HttpClient? _updateHttpClient;
-    private static HttpClient UpdateHttpClient =>
-        _updateHttpClient ??= new HttpClient(
+    private static string? _updateHttpPolicyDescriptor;
+
+    /// <summary>
+    /// Resolves the authoritative connectivity policy over IPC and
+    /// returns an HttpClient whose transport follows it.
+    /// Returns null (after showing an actionable message) when the
+    /// authoritative configuration is unavailable or invalid: the check
+    /// is deferred and NO network request is made — there is never a
+    /// silent fallback to direct or system connectivity.
+    /// </summary>
+    private async Task<HttpClient?> ResolveUpdateHttpClientAsync()
+    {
+        ServiceResponse configurationResponse;
+
+        try
+        {
+            configurationResponse =
+                await _client.SendAsync(PathVeerCommand.GetConfiguration);
+        }
+        catch (Exception exception)
+        {
+            MessageBox.Show(
+                "The PathVeer Service is not reachable, so the " +
+                "connectivity configuration is unknown. The update " +
+                "check was deferred (no network attempt was made).\n\n" +
+                "Details: " + exception.Message,
+                "PathVeer - app update check",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return null;
+        }
+
+        // An older Service without this IPC field also means "unknown
+        // connectivity configuration" — defer, never guess. (Also true
+        // when the response carries no policy at all.) A Success=false
+        // response (e.g. desired-configuration unavailable) still carries
+        // the connectivity policy, which is the only thing needed here.
+        var policy = configurationResponse.UpstreamProxy;
+        if (policy is null)
+        {
+            MessageBox.Show(
+                "The PathVeer Service did not report its connectivity " +
+                "configuration (possibly an older Service version). " +
+                "The update check was deferred (no network attempt was " +
+                "made). Upgrade the PathVeer Service to enable this.",
+                "PathVeer - app update check",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return null;
+        }
+
+        if (!policy.IsValid)
+        {
+            MessageBox.Show(
+                "The Service's upstream proxy configuration is invalid, " +
+                "so the update check was deferred (no network attempt " +
+                "was made; there is no direct or system fallback).\n\n" +
+                "Fix: correct the UpstreamProxy configuration and " +
+                "restart the PathVeer Service.\n\nDetails: " +
+                policy.ValidationError,
+                "PathVeer - app update check",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return null;
+        }
+
+        if (_updateHttpClient is not null
+            && _updateHttpPolicyDescriptor == policy.Descriptor)
+        {
+            return _updateHttpClient;
+        }
+
+        _updateHttpClient?.Dispose();
+        _updateHttpClient = new HttpClient(
             UpstreamProxyTransport.CreateHandler(
-                UpstreamProxyOptions.FromEnvironment()))
+                new UpstreamProxyOptions
+                {
+                    Mode = policy.Mode!.Value,
+                    Host = policy.Host,
+                    Port = policy.Port
+                }))
         {
             Timeout = TimeSpan.FromMinutes(15)
         };
+        _updateHttpPolicyDescriptor = policy.Descriptor;
+        return _updateHttpClient;
+    }
 
     private static ReleaseSignatureVerifier BuildReleaseVerifier()
     {

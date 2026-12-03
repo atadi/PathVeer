@@ -6,6 +6,7 @@ using PathVeer.Core.Configuration;
 using PathVeer.Core.CustomRoutes;
 using PathVeer.Core.Diagnostics;
 using PathVeer.Core.Ipc;
+using PathVeer.Core.Networking;
 using PathVeer.Core.Routing;
 using PathVeer.Core.Runtime;
 using PathVeer.Core.Vpn;
@@ -33,6 +34,8 @@ public class NamedPipeCommandServer
     private readonly SupportBundleCommandHandler
         _supportBundleHandler;
     private readonly CloudCommandHandler _cloud;
+    private readonly UpstreamProxyTransportPolicy
+        _upstreamProxyPolicy;
     private readonly ILogger<NamedPipeCommandServer> _logger;
 
     public NamedPipeCommandServer(
@@ -49,6 +52,7 @@ public class NamedPipeCommandServer
         ExecutionPreviewCommandHandler executionPreviewHandler,
         SupportBundleCommandHandler supportBundleHandler,
         CloudCommandHandler cloud,
+        UpstreamProxyTransportPolicy upstreamProxyPolicy,
         ILogger<NamedPipeCommandServer> logger)
     {
         _controller = controller;
@@ -64,6 +68,7 @@ public class NamedPipeCommandServer
         _executionPreviewHandler = executionPreviewHandler;
         _supportBundleHandler = supportBundleHandler;
         _cloud = cloud;
+        _upstreamProxyPolicy = upstreamProxyPolicy;
         _logger = logger;
     }
 
@@ -659,16 +664,32 @@ public class NamedPipeCommandServer
         }
         catch (DesiredConfigurationException exception)
         {
-            return Failure(
-                "CONFIGURATION_UNAVAILABLE",
-                exception.Message);
+            // Desired-configuration unavailability is orthogonal to the
+            // connectivity policy: still expose the effective upstream
+            // proxy status so consumers (Tray) never have to guess.
+            return new ServiceResponse
+            {
+                Success = false,
+                ErrorCode = "CONFIGURATION_UNAVAILABLE",
+                Message = exception.Message,
+                UpstreamProxy =
+                    _upstreamProxyPolicy.DescribeStatus()
+            };
         }
 
         return new ServiceResponse
         {
             Success = true,
             Message = "Desired configuration retrieved.",
-            Configuration = configuration
+            Configuration = configuration,
+
+            // The Service owns the connectivity configuration; expose its
+            // effective, non-sensitive policy + validation status so the
+            // Tray builds its outbound transport from the authoritative
+            // source. Invalid configurations are reported as-is (the
+            // Tray must defer, never guess).
+            UpstreamProxy =
+                _upstreamProxyPolicy.DescribeStatus()
         };
     }
 

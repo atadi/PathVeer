@@ -9,6 +9,7 @@ using PathVeer.Core.Vpn;
 using PathVeer.Core.Observability;
 using PathVeer.Core.Prefixes;
 using PathVeer.Core.Cloud;
+using PathVeer.Core.Networking;
 
 namespace PathVeer.Core.Ipc;
 
@@ -66,6 +67,16 @@ public sealed record ServiceResponse
     /// The credential is deliberately NOT included.
     /// </summary>
     public CloudRegistrationView? CloudRegistration { get; init; }
+
+    /// <summary>
+    /// Effective, non-sensitive upstream proxy connectivity policy and
+    /// validation status, served by the Service as the single
+    /// configuration authority (Phase 3B). Null from Services that
+    /// predate the field — consumers must treat null as "authoritative
+    /// connectivity configuration unavailable" and defer outbound
+    /// network operations rather than guessing.
+    /// </summary>
+    public UpstreamProxyConnectivityStatus? UpstreamProxy { get; init; }
 
     /// <summary>
     /// When a country-set command also triggered a prefix refresh, reports

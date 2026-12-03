@@ -341,6 +341,8 @@ public sealed class NamedPipeCommandServerExceptionBoundaryTests
             null!, // ExecutionPreviewCommandHandler (unused by these tests)
             null!, // SupportBundleCommandHandler (unused by these tests)
             null!, // CloudCommandHandler (unused by these tests)
+            UpstreamProxyTransportPolicy.CreateValid(
+                new UpstreamProxyOptions()),
             NullLogger<NamedPipeCommandServer>.Instance);
 
     private OpenVpnEndpointProvider BuildVpnProvider() =>

@@ -128,20 +128,40 @@ public static class ServiceCompositionRoot
         // Explicit upstream proxy policy for PathVeer's own outbound HTTP
         // clients (prefix downloads, prefix update checks, Cloud
         // enrollment/heartbeat). Absent configuration means System mode —
-        // the exact pre-existing behavior. Invalid configuration fails
-        // fast at host startup, like every other validated option.
-        UpstreamProxyOptions upstreamProxyOptions = new();
-        configuration.GetSection(
-            "UpstreamProxy").Bind(upstreamProxyOptions);
-        UpstreamProxyOptions.Validate(upstreamProxyOptions);
-        services.AddSingleton(upstreamProxyOptions);
+        // the exact pre-existing behavior. INVALID configuration does NOT
+        // terminate the Service (Phase 3B failure isolation): local
+        // routing, IPC, CLI, and Tray stay fully operational while the
+        // affected outbound requests fail with actionable diagnostics and
+        // no direct or system fallback. The policy is created lazily so
+        // binding/validation runs inside the provider (with logging).
         services.AddSingleton<UpstreamProxyTransportPolicy>(
             serviceProvider =>
-                new UpstreamProxyTransportPolicy(
-                    serviceProvider.GetRequiredService<
-                        UpstreamProxyOptions>(),
+            {
+                ILogger<UpstreamProxyTransportPolicy> policyLogger =
                     serviceProvider.GetService<
-                        ILogger<UpstreamProxyTransportPolicy>>()));
+                        ILogger<UpstreamProxyTransportPolicy>>()!;
+
+                try
+                {
+                    UpstreamProxyOptions upstreamProxyOptions = new();
+                    configuration.GetSection(
+                        "UpstreamProxy").Bind(upstreamProxyOptions);
+                    upstreamProxyOptions.Validate();
+
+                    return UpstreamProxyTransportPolicy.CreateValid(
+                        upstreamProxyOptions,
+                        policyLogger);
+                }
+                catch (Exception exception)
+                    when (exception is FormatException
+                        or InvalidOperationException
+                        or ArgumentException)
+                {
+                    return UpstreamProxyTransportPolicy.CreateInvalid(
+                        exception.Message,
+                        policyLogger);
+                }
+            });
 
         services.AddHttpClient("prefix-update-check", client =>
         {
