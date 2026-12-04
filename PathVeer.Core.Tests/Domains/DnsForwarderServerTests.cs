@@ -114,7 +114,7 @@ public sealed class DnsForwarderServerTests
     }
 
     [Fact]
-    public async Task Forwarder_UnparseableUpstreamResponse_ReleasedUnchanged_FailOpen()
+    public async Task Forwarder_SpoofedUpstreamResponse_ReturnsServfail()
     {
         DomainFamilyStore store = new(Options(), () => DateTimeOffset.UtcNow);
         SimulatedRouteDecisionCoordinator coordinator = new();
@@ -125,6 +125,10 @@ public sealed class DnsForwarderServerTests
             coordinator,
             Options());
 
+        // The malformed stub answers with a garbage payload whose
+        // transaction ID does NOT match the forwarded query: integrity
+        // verification drops it and the client receives SERVFAIL
+        // (spoof resistance, Phase 3E.2B §6).
         MalformedUpstreamStub upstream = new();
         upstream.Start();
 
@@ -140,9 +144,8 @@ public sealed class DnsForwarderServerTests
             "tamin.ir",
             TypeA);
 
-        // The garbage payload was released verbatim (fail-open) and no
-        // classification decisions were made.
-        Assert.Null(DnsMessageReader.TryParse(response));
+        Assert.Equal(2, response[3] & 0x0F); // SERVFAIL
+        Assert.Null(store.Get("tamin.ir"));
         Assert.Empty(coordinator.Requests);
     }
 

@@ -152,6 +152,8 @@ public static class TelemetryOutcomeMapper
             nameof(PathVeerCommand.CloudStatus),
         PathVeerCommand.CloudReset =>
             nameof(PathVeerCommand.CloudReset),
+        PathVeerCommand.DirectTargetsExport =>
+            nameof(PathVeerCommand.DirectTargetsExport),
         _ => PathVeerTagValues.OutcomeUnknown,
     };
 }

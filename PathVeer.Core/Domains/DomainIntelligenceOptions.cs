@@ -1,3 +1,5 @@
+using System.Net;
+
 namespace PathVeer.Core.Domains;
 
 /// <summary>
@@ -10,7 +12,12 @@ public sealed class DomainIntelligenceOptions
     /// <summary>Master feature flag. Default false.</summary>
     public bool Enabled { get; set; }
 
-    /// <summary>Local UDP/TCP listen port for the resolver.</summary>
+    /// <summary>
+    /// Local UDP/TCP listen port for the resolver. Production integration
+    /// uses 53 (NRPT nameservers are always queried on port 53 —
+    /// arbitrary ports are not supported by Windows NRPT); higher ports
+    /// are retained for automated tests.
+    /// </summary>
     public int ListenPort { get; set; } = 5353;
 
     /// <summary>
@@ -43,15 +50,43 @@ public sealed class DomainIntelligenceOptions
 
     /// <summary>
     /// How long the pipeline waits for the routing authority to confirm a
-    /// new direct route before releasing the DNS response anyway
-    /// (fail-open, documented: the route may lag the response).
+    /// new direct route. Exceeding it returns SERVFAIL for that response
+    /// (no fail-open release of private-intranet answers). Production
+    /// default sized from the disposable-VM route-installation measurement
+    /// plan; increase only with measured evidence.
     /// </summary>
     public TimeSpan RouteConfirmTimeout { get; set; } =
-        TimeSpan.FromMilliseconds(250);
+        TimeSpan.FromMilliseconds(750);
 
-    /// <summary>How long a learned policy supersedes manual handling
-    /// check intervals.</summary>
-    public int ManualOverrideRefreshSeconds { get; set; } = 30;
+    /// <summary>
+    /// How often the upstream resolver is re-resolved (adapter DNS /
+    /// VPN-provided DNS changes) and after upstream failures.
+    /// </summary>
+    public int UpstreamRefreshSeconds { get; set; } = 30;
+
+    /// <summary>Maximum forwarded DNS message size (bytes).</summary>
+    public int MaxDnsMessageBytes { get; set; } = 65535;
+
+    /// <summary>
+    /// Whether the NRPT catch-all policy is managed by the feature.
+    /// Separate from <see cref="Enabled"/> so the resolver can run in
+    /// test/manual mode without touching Windows DNS policy.
+    /// Default false.
+    /// </summary>
+    public bool NrptEnabled { get; set; }
+
+    /// <summary>Display-name marker stamped on PathVeer-owned NRPT
+    /// rules (ownership identification for cleanup).</summary>
+    public string NrptOwnedRuleMarker { get; set; } =
+        "PathVeer Domain Intelligence (managed)";
+
+    /// <summary>
+    /// Fallback DNS server included in the NRPT rule's nameserver list
+    /// AFTER the local resolver: if the PathVeer resolver dies, Windows
+    /// fails over to this server and DNS keeps working (independent
+    /// crash recovery, no extra process). Empty = disabled.
+    /// </summary>
+    public string NrptFallbackDnsServer { get; set; } = "";
 
     public void Validate()
     {
@@ -98,6 +133,33 @@ public sealed class DomainIntelligenceOptions
         {
             throw new InvalidOperationException(
                 "DomainIntelligence lifetimes must be positive.");
+        }
+
+        if (UpstreamRefreshSeconds <= 0 || MaxDnsMessageBytes < 12)
+        {
+            throw new InvalidOperationException(
+                "DomainIntelligence upstream-refresh/message-size limits " +
+                "are invalid.");
+        }
+
+        // NRPT sends port-53 DNS queries to the rule's nameservers —
+        // arbitrary ports are NOT supported by Windows NRPT — so a
+        // managed NRPT policy requires the resolver to listen on 53.
+        if (NrptEnabled && ListenPort != 53)
+        {
+            throw new InvalidOperationException(
+                "DomainIntelligence NrptEnabled requires ListenPort 53 " +
+                "(Windows NRPT always queries nameservers on port 53); " +
+                "higher ports are reserved for automated tests.");
+        }
+
+        if (NrptEnabled
+            && !string.IsNullOrWhiteSpace(NrptFallbackDnsServer)
+            && !IPAddress.TryParse(NrptFallbackDnsServer, out _))
+        {
+            throw new InvalidOperationException(
+                "DomainIntelligence NrptFallbackDnsServer must be an IP " +
+                "address when set.");
         }
     }
 }

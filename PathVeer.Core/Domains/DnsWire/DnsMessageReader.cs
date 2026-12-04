@@ -27,7 +27,10 @@ public sealed record ParsedDnsMessage(
     int AnswerCount,
     bool RecursionAvailable,
     byte Rcode,
-    IReadOnlyList<DnsAnswerRecord> Answers);
+    IReadOnlyList<DnsAnswerRecord> Answers,
+    string? QuestionName = null,
+    ushort QuestionType = 0,
+    ushort QuestionClass = 0);
 
 public static class DnsMessageReader
 {
@@ -53,11 +56,24 @@ public static class DnsMessageReader
 
             int offset = 12;
 
+            string? questionName = null;
+            ushort questionType = 0;
+            ushort questionClass = 0;
+
             for (int i = 0; i < qd && offset < message.Length; i++)
             {
-                if (!SkipName(message, ref offset))
+                string? name = TryReadName(message, ref offset);
+
+                if (name is null || offset + 4 > message.Length)
                 {
                     return null;
+                }
+
+                if (i == 0)
+                {
+                    questionName = name;
+                    questionType = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(message.AsSpan(offset));
+                    questionClass = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(message.AsSpan(offset + 2));
                 }
 
                 offset += 4; // type + class
@@ -104,7 +120,10 @@ public static class DnsMessageReader
                 an,
                 ra,
                 rcode,
-                answers);
+                answers,
+                questionName,
+                questionType,
+                questionClass);
         }
         catch (IndexOutOfRangeException)
         {
@@ -160,8 +179,7 @@ public static class DnsMessageReader
     /// <summary>Reads a (possibly compressed) name; returns null on any
     /// structural anomaly (bounds violation, pointer loop).</summary>
     public static string? TryReadName(byte[] message, ref int offset)
-    {
-        List<string> labels = [];
+    {        List<string> labels = [];
         int jumps = 0;
         int cursor = offset;
         bool jumped = false;
@@ -253,4 +271,39 @@ public static class DnsMessageReader
     {
         return TryReadName(message, ref offset) is not null;
     }
+
+    /// <summary>
+    /// Builds a SERVFAIL response for a query: preserves the transaction
+    /// ID and echoed question, sets QR=1, RCODE=2 (SERVFAIL), zero
+    /// answer records. Used when a required direct route could not be
+    /// confirmed or the upstream resolver failed.
+    /// </summary>
+    public static byte[] BuildServfail(byte[] query)
+    {
+        if (query is null || query.Length < 12)
+        {
+            return
+            [
+                0, 0,                // ID 0
+                0x81, 0x82,          // QR=1, opcode 0, RD=1, RCODE=2
+                0, 0,                // QD 0
+                0, 0,                // AN 0
+                0, 0,                // NS 0
+                0, 0                 // AR 0
+            ];
+        }
+
+        byte[] response = (byte[])query.Clone();
+        response[2] = (byte)((response[2] | 0x80) & 0x9F); // QR=1, clear AA + TC
+        response[3] = (byte)((response[3] & 0xF0) | 0x02); // RCODE=2 SERVFAIL
+        response[6] = 0;         // ANCOUNT 0
+        response[7] = 0;
+        response[8] = 0;         // NSCOUNT 0
+        response[9] = 0;
+        response[10] = 0;        // ARCOUNT 0
+        response[11] = 0;
+        return response;
+    }
 }
+
+

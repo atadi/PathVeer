@@ -1,18 +1,20 @@
-using System.Net;
-
 namespace PathVeer.Core.Domains;
 
 /// <summary>
 /// Coordination interface between the DNS classification pipeline and
 /// the Service routing authority. There is NO second route-mutation
 /// authority: the coordinator runs INSIDE the Service and forwards the
-/// decision to the existing route pipeline (simulated in this phase).
+/// decision to the existing route pipeline (the production
+/// implementation executes a targeted install through the Service-owned
+/// route manager and CONFIRMS the effective Windows route before
+/// returning).
 ///
 /// Contract: the DNS pipeline awaits the confirmation (bounded by
 /// <see cref="DomainIntelligenceOptions.RouteConfirmTimeout"/>) so the
 /// route is in place before the DNS response is released when possible.
 /// Implementations must never block unboundedly and must never run a
 /// full reconciliation cycle per request (targeted installation only).
+/// The request/result records live in <see cref="DomainFamilyModels"/>.
 /// </summary>
 public interface IRouteDecisionCoordinator
 {
@@ -22,9 +24,10 @@ public interface IRouteDecisionCoordinator
 }
 
 /// <summary>
-/// Simulated coordinator for this phase: records requests and confirms
-/// immediately. Production integration replaces this with an in-process
-/// targeted route-installation path inside the Service authority.
+/// Simulated coordinator for isolated testing: records requests and
+/// confirms immediately. Production wiring uses
+/// <see cref="RouteDecisionCoordinator"/> (targeted install + effective-
+/// route confirmation through the Service-owned route manager).
 /// </summary>
 public sealed class SimulatedRouteDecisionCoordinator :
     IRouteDecisionCoordinator
@@ -66,27 +69,4 @@ public sealed class SimulatedRouteDecisionCoordinator :
             Reason: confirmed ? null : "simulated route-installation failure",
             CoordinatorLatency: TimeSpan.Zero));
     }
-}
-
-/// <summary>
-/// Supplies the safety context the pipeline evaluates against:
-/// the effective country-prefix routes (for redundant-route
-/// suppression) and the protected local/VPN-adapter subnets.
-/// </summary>
-public interface IDomainRoutingSafetyContext
-{
-    IReadOnlyList<IPNetwork> GetEffectiveCountryPrefixes();
-
-    IReadOnlyList<IPNetwork> GetProtectedLocalSubnets();
-}
-
-/// <summary>Supplies manually configured domains (highest precedence).</summary>
-public interface IManualDomainOverrideSource
-{
-    /// <summary>
-    /// Returns the set of registrable domains that are explicitly
-    /// managed by the operator (manual custom routes). Auto-learning
-    /// never touches these.
-    /// </summary>
-    IReadOnlyCollection<string> GetManuallyManagedDomains();
 }

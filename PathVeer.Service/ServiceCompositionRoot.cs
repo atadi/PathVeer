@@ -1,8 +1,10 @@
+using System.Net;
 using PathVeer.Core;
 using PathVeer.Core.Installation;
 using PathVeer.Core.Configuration;
 using PathVeer.Core.CustomRoutes;
 using PathVeer.Core.Domains;
+using PathVeer.Core.Domains.Nrpt;
 using PathVeer.Core.Diagnostics;
 using PathVeer.Core.Diagnostics.Configuration;
 using PathVeer.Core.Diagnostics.Routing;
@@ -25,6 +27,7 @@ using PathVeer.Core.SystemTools;
 using PathVeer.Core.Vpn;
 using PathVeer.Core.Cloud;
 using PathVeer.Service.Ipc;
+using PathVeer.Service.Domains;
 using PathVeer.Service.Operations;
 using PathVeer.Service.Persistence;
 using Microsoft.Extensions.Configuration;
@@ -126,10 +129,10 @@ public static class ServiceCompositionRoot
         PrefixUpdateCheckOptions.Validate(prefixUpdateCheckOptions);
         services.AddSingleton(prefixUpdateCheckOptions);
 
-        // Domain intelligence (Phase 3E.2A): DNS-aware routing pipeline.
+        // Domain intelligence (Phase 3E.2A/3E.2B): DNS-aware routing pipeline.
         // DISABLED by default — no DNS socket, NRPT rules or interception
         // exists unless explicitly enabled. Registered for composition
-        // validation only when disabled.
+        // validation regardless (the hosted service no-ops when disabled).
         DomainIntelligenceOptions domainIntelligenceOptions = new();
         configuration.GetSection(
             "DomainIntelligence").Bind(domainIntelligenceOptions);
@@ -138,20 +141,28 @@ public static class ServiceCompositionRoot
         services.AddSingleton<DomainFamilyStore>(
             serviceProvider => new DomainFamilyStore(
                 serviceProvider.GetRequiredService<DomainIntelligenceOptions>()));
-        services.AddSingleton<IRouteDecisionCoordinator>(
-            new SimulatedRouteDecisionCoordinator());
+        services.AddSingleton<DomainIntelligenceStateStore>(
+            serviceProvider => new DomainIntelligenceStateStore(
+                Path.Combine(dataDirectory, "domain-intelligence-state.json")));
+        services.AddSingleton<PublicSuffixList>(PublicSuffixList.LoadEmbedded());
+        services.AddSingleton<IRouteDecisionCoordinator, RouteDecisionCoordinator>();
+        services.AddSingleton<IDomainRoutePolicySource, DomainRoutePolicySource>();
+        services.AddSingleton<IManualDomainOverrideSource>(new EmptyManualDomainOverrideSource());
+        services.AddSingleton<INrptCommandRunner, WindowsNrptCommandRunner>();
+        services.AddSingleton<NrptPolicyManager>();
         services.AddSingleton<IDomainRoutingSafetyContext>(
-            serviceProvider => new StaticDomainRoutingSafetyContext(
+            new StaticDomainRoutingSafetyContext(
                 countryPrefixes: [],
                 protectedSubnets: []));
-        services.AddSingleton<IManualDomainOverrideSource>(
-            new EmptyManualDomainOverrideSource());
+        services.AddSingleton<DomainClassificationPipeline>();
 
-        if (domainIntelligenceOptions.Enabled)
-        {
-            services.AddHostedService<
-                PathVeer.Service.Domains.DomainIntelligenceHostedService>();
-        }
+        // The production upstream resolver: null → the forwarder follows
+        // its own priority (explicit config → adapter DNS, so
+        // WireGuard-provided DNS is picked up automatically).
+        services.AddSingleton<Func<IPEndPoint?>>(new Func<IPEndPoint?>(() => null));
+
+        services.AddSingleton<
+            PathVeer.Service.Domains.DomainIntelligenceHostedService>();
 
         // Explicit upstream proxy policy for PathVeer's own outbound HTTP        // clients (prefix downloads, prefix update checks, Cloud
         // enrollment/heartbeat). Absent configuration means System mode —
@@ -644,3 +655,7 @@ public static class ServiceCompositionRoot
         return services;
     }
 }
+
+
+
+

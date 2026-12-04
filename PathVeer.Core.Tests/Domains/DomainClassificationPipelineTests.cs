@@ -440,9 +440,10 @@ public sealed class DomainClassificationPipelineTests
 
         DomainRouteDecision decision = Assert.Single(result.Decisions);
         Assert.Equal(DomainRouteAction.Install, decision.Action);
-        Assert.Contains("FAILED", decision.Reason, StringComparison.Ordinal);
         Assert.False(Assert.Single(result.Confirmations).Confirmed);
-        Assert.True(result.ResponseReleased);
+        Assert.Equal(
+            DomainClassificationPipeline.ResponseDisposition.ServfailRouteNotConfirmed,
+            result.Disposition);
     }
 
     [Fact]
@@ -527,5 +528,7 @@ public sealed class DomainClassificationPipelineTests
         public IReadOnlyCollection<string> GetManuallyManagedDomains() => domains;
     }
 }
+
+
 
 

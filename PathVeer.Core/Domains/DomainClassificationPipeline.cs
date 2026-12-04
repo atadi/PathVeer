@@ -41,6 +41,12 @@ public sealed class DomainClassificationPipeline
     private readonly DomainIntelligenceOptions _options;
     private readonly Func<DateTimeOffset> _clock;
 
+    /// <summary>
+    /// The family store this pipeline classifies into (single
+    /// classification authority shared with the route policy source).
+    /// </summary>
+    public DomainFamilyStore Store => _store;
+
     public DomainClassificationPipeline(
         PublicSuffixList publicSuffix,
         DomainFamilyStore store,
@@ -59,12 +65,28 @@ public sealed class DomainClassificationPipeline
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
 
+    public enum ResponseDisposition
+    {
+        /// <summary>No new route was required: release the response.</summary>
+        Release = 0,
+
+        /// <summary>A required direct route was confirmed: release.</summary>
+        ReleaseRouteConfirmed = 1,
+
+        /// <summary>
+        /// A required direct route could not be confirmed within the
+        /// bounded deadline: the caller MUST return SERVFAIL instead of
+        /// releasing the answer (first-connection correctness).
+        /// </summary>
+        ServfailRouteNotConfirmed = 2
+    }
+
     public sealed record ClassificationResult(
         string Family,
         DomainFamilyVerdict Verdict,
         IReadOnlyList<DomainRouteDecision> Decisions,
         IReadOnlyList<RouteDecisionResult> Confirmations,
-        bool ResponseReleased);
+        ResponseDisposition Disposition);
 
     /// <summary>
     /// Processes an upstream response. Returns the emitted decisions and
@@ -93,7 +115,7 @@ public sealed class DomainClassificationPipeline
                 DomainFamilyVerdict.Unknown,
                 decisions,
                 confirmations,
-                ResponseReleased: true);
+                ResponseDisposition.Release);
         }
 
         var ipv4 = DnsMessageReader.ExtractIpv4(upstreamResponse);
@@ -105,7 +127,7 @@ public sealed class DomainClassificationPipeline
                 _store.Get(family)?.Verdict ?? DomainFamilyVerdict.Unknown,
                 decisions,
                 confirmations,
-                ResponseReleased: true);
+                ResponseDisposition.Release);
         }
 
         bool hasDomestic = ipv4.Any(a => _safety.GetEffectiveCountryPrefixes()
@@ -155,15 +177,17 @@ public sealed class DomainClassificationPipeline
 
                 if (!confirmation.Confirmed)
                 {
-                    // Fail-open: the response is still released (bounded
-                    // await already elapsed); the route may lag. Recorded
-                    // in the decision log for diagnostics.
-                    decisions[^1] = decisions[^1] with
-                    {
-                        Reason = decision.Reason +
-                            " [route confirmation FAILED: " +
-                            confirmation.Reason + "]"
-                    };
+                    // A REQUIRED direct route could not be confirmed within
+                    // the bounded deadline: the pipeline mandates SERVFAIL
+                    // (first-connection correctness — the private-intranet
+                    // answer must never be released as "prepared for direct
+                    // routing" without its route).
+                    return new ClassificationResult(
+                        family,
+                        familyState?.Verdict ?? DomainFamilyVerdict.Unknown,
+                        decisions,
+                        confirmations,
+                        ResponseDisposition.ServfailRouteNotConfirmed);
                 }
             }
         }
@@ -173,7 +197,7 @@ public sealed class DomainClassificationPipeline
             familyState?.Verdict ?? DomainFamilyVerdict.Unknown,
             decisions,
             confirmations,
-            ResponseReleased: true);
+            ResponseDisposition.Release);
     }
 
     private DomainRouteDecision EvaluateAnswer(

@@ -20,6 +20,8 @@ public sealed class PathVeerRuntimeObservationSource :
     private readonly IRouteManager _routeManager;
     private readonly RuntimeCycleProfiler _profiler;
     private readonly ICustomRouteResolver? _customRouteResolver;
+    private readonly PathVeer.Core.Domains.IDomainRoutePolicySource?
+        _domainRoutePolicySource;
 
     public PathVeerRuntimeObservationSource(
         string profilePath,
@@ -29,7 +31,9 @@ public sealed class PathVeerRuntimeObservationSource :
         Func<DirectCountryCode> countryResolver,
         IRouteManager routeManager,
         RuntimeCycleProfiler? profiler = null,
-        ICustomRouteResolver? customRouteResolver = null)
+        ICustomRouteResolver? customRouteResolver = null,
+        PathVeer.Core.Domains.IDomainRoutePolicySource?
+            domainRoutePolicySource = null)
     {
         _profilePath = profilePath;
         _vpnEndpointProvider = vpnEndpointProvider;
@@ -39,6 +43,7 @@ public sealed class PathVeerRuntimeObservationSource :
         _routeManager = routeManager;
         _profiler = profiler ?? RuntimeCycleProfiler.Noop;
         _customRouteResolver = customRouteResolver;
+        _domainRoutePolicySource = domainRoutePolicySource;
     }
 
     public bool VpnProfileExists =>
@@ -151,7 +156,33 @@ public sealed class PathVeerRuntimeObservationSource :
 
             if (customResult.Prefixes.Count == 0)
             {
+                // Learned domain-intelligence routes can still contribute
+                // (Phase 3E.2B): they join the desired-prefix merge through
+                // the same ownership machinery as custom routes.
+                if (_domainRoutePolicySource is not null)
+                {
+                    IReadOnlyList<string> learned =
+                        await _domainRoutePolicySource.GetLearnedPrefixesAsync(
+                            cancellationToken);
+
+                    return prefixes.Concat(learned).Distinct(
+                        StringComparer.OrdinalIgnoreCase).ToArray();
+                }
+
                 return prefixes;
+            }
+
+            if (_domainRoutePolicySource is not null)
+            {
+                IReadOnlyList<string> learned =
+                    await _domainRoutePolicySource.GetLearnedPrefixesAsync(
+                        cancellationToken);
+
+                return prefixes
+                    .Concat(customResult.Prefixes)
+                    .Concat(learned)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
             }
 
             return prefixes
