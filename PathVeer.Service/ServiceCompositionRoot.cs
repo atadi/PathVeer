@@ -2,6 +2,7 @@ using PathVeer.Core;
 using PathVeer.Core.Installation;
 using PathVeer.Core.Configuration;
 using PathVeer.Core.CustomRoutes;
+using PathVeer.Core.Domains;
 using PathVeer.Core.Diagnostics;
 using PathVeer.Core.Diagnostics.Configuration;
 using PathVeer.Core.Diagnostics.Routing;
@@ -125,8 +126,34 @@ public static class ServiceCompositionRoot
         PrefixUpdateCheckOptions.Validate(prefixUpdateCheckOptions);
         services.AddSingleton(prefixUpdateCheckOptions);
 
-        // Explicit upstream proxy policy for PathVeer's own outbound HTTP
-        // clients (prefix downloads, prefix update checks, Cloud
+        // Domain intelligence (Phase 3E.2A): DNS-aware routing pipeline.
+        // DISABLED by default — no DNS socket, NRPT rules or interception
+        // exists unless explicitly enabled. Registered for composition
+        // validation only when disabled.
+        DomainIntelligenceOptions domainIntelligenceOptions = new();
+        configuration.GetSection(
+            "DomainIntelligence").Bind(domainIntelligenceOptions);
+        domainIntelligenceOptions.Validate();
+        services.AddSingleton(domainIntelligenceOptions);
+        services.AddSingleton<DomainFamilyStore>(
+            serviceProvider => new DomainFamilyStore(
+                serviceProvider.GetRequiredService<DomainIntelligenceOptions>()));
+        services.AddSingleton<IRouteDecisionCoordinator>(
+            new SimulatedRouteDecisionCoordinator());
+        services.AddSingleton<IDomainRoutingSafetyContext>(
+            serviceProvider => new StaticDomainRoutingSafetyContext(
+                countryPrefixes: [],
+                protectedSubnets: []));
+        services.AddSingleton<IManualDomainOverrideSource>(
+            new EmptyManualDomainOverrideSource());
+
+        if (domainIntelligenceOptions.Enabled)
+        {
+            services.AddHostedService<
+                PathVeer.Service.Domains.DomainIntelligenceHostedService>();
+        }
+
+        // Explicit upstream proxy policy for PathVeer's own outbound HTTP        // clients (prefix downloads, prefix update checks, Cloud
         // enrollment/heartbeat). Absent configuration means System mode —
         // the exact pre-existing behavior. INVALID configuration does NOT
         // terminate the Service (Phase 3B failure isolation): local

@@ -17,6 +17,7 @@
   <ItemGroup>
     <EmbeddedResource Include="Update\BuiltInReleaseTrust\pv-meta-prod-2026-01.json" LogicalName="PathVeer.Core.Update.BuiltInReleaseTrust.pv-meta-prod-2026-01.json" />
     <EmbeddedResource Include="Update\BuiltInReleaseTrust\pv-meta-dev-2026-01.json" LogicalName="PathVeer.Core.Update.BuiltInReleaseTrust.pv-meta-dev-2026-01.json" />
+    <EmbeddedResource Include="Domains\Resources\public_suffix_list.dat" LogicalName="PathVeer.Core.Domains.Resources.public_suffix_list.dat" />
   </ItemGroup>
 
 </Project>
