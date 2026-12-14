@@ -200,11 +200,20 @@ public sealed class DomainIntelligenceHostedService : IHostedService
                 if (activation.Success)
                 {
                     _nrptActivated = true;
+
+                    // Preserve the coordinator's persisted owned-route
+                    // identities: constructing a fresh record without them
+                    // clobbered route ownership at every (re)activation and
+                    // orphaned the previous run's learned routes (Phase
+                    // 3E.3B live finding).
+                    DomainIntelligenceState current = _stateStore.Load();
+
                     _stateStore.Save(new DomainIntelligenceState
                     {
                         NrptActive = true,
                         ActivatedAtUtc = DateTimeOffset.UtcNow,
-                        OwnedNamespaces = activation.OwnedNamespaces
+                        OwnedNamespaces = activation.OwnedNamespaces,
+                        OwnedRouteIdentities = current.OwnedRouteIdentities
                     });
 
                     _logger.LogInformation(
@@ -256,6 +265,8 @@ public sealed class DomainIntelligenceHostedService : IHostedService
         }
 
         // Deactivation ordering: NRPT removed BEFORE the listener stops.
+        bool deactivationSucceeded = false;
+
         if (_nrptActivated && _nrptManager is not null)
         {
             try
@@ -265,7 +276,7 @@ public sealed class DomainIntelligenceHostedService : IHostedService
 
                 if (deactivation.Success)
                 {
-                    _stateStore.Clear();
+                    deactivationSucceeded = true;
                     _logger.LogInformation(
                         "Owned NRPT rules removed ({Count}).",
                         deactivation.RemovedRules);
@@ -290,9 +301,19 @@ public sealed class DomainIntelligenceHostedService : IHostedService
             _nrptActivated = false;
         }
 
+        // Learned-route cleanup BEFORE the state file is cleared: the
+        // family store is memory-only, so owned learned routes cannot be
+        // maintained after this process is gone. Persisted identities
+        // make the next start's recovery pass retry on failure.
         if (_routeCoordinator is not null)
         {
+            await _routeCoordinator.RemoveAllOwnedRoutesAsync(cancellationToken);
             await _routeCoordinator.RemoveExpiredAsync();
+        }
+
+        if (deactivationSucceeded)
+        {
+            _stateStore.Clear();
         }
 
         if (_forwarder is not null)

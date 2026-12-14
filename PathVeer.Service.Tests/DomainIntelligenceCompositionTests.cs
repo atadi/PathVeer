@@ -266,23 +266,154 @@ public sealed class DomainIntelligenceCompositionTests : IDisposable
         Assert.False(stateStore.Load().NrptActive);
     }
 
+    [Fact]
+    public async Task Activation_PreservesPersistedOwnedRouteIdentities()
+    {
+        // Regression (Phase 3E.3B live finding): the activation save used
+        // to construct a FRESH state record, clobbering the coordinator's
+        // persisted OwnedRouteIdentities and orphaning the previous
+        // run's learned routes.
+        string statePath = Path.Combine(
+            _dataDirectory,
+            "domain-intelligence-state.json");
+        DomainIntelligenceStateStore stateStore = new(statePath);
+        stateStore.Save(new DomainIntelligenceState
+        {
+            NrptActive = false,
+            OwnedRouteIdentities = ["10.19.171.220/32|172.19.0.2|80"]
+        });
+
+        RecordingNrptRunner runner = new();
+        DomainIntelligenceOptions options = new()
+        {
+            Enabled = true,
+            NrptEnabled = true,
+            // A free high test port (5353 collides with the system's
+            // native mDNS listener on real hosts; NrptEnabled's port-53
+            // requirement is enforced by Validate() in composition, not
+            // needed for this lifecycle test).
+            ListenPort = ReserveFreeLoopbackPort(),
+            NrptFallbackDnsServer = "192.168.100.1"
+        };
+
+        DomainIntelligenceHostedService hostedService = BuildHostedService(
+            options,
+            stateStore,
+            runner);
+
+        CancellationTokenSource cts = new(TimeSpan.FromSeconds(30));
+        await hostedService.StartAsync(cts.Token);
+
+        // Diagnostics on failure: what did the runner execute, and what
+        // state actually landed?
+        if (!stateStore.Load().NrptActive)
+        {
+            Assert.Fail(
+                "activation did not persist NrptActive. Commands: " +
+                string.Join(" || ", runner.ExecutedCommands));
+        }
+
+        DomainIntelligenceState saved = stateStore.Load();
+
+        Assert.True(saved.NrptActive);
+        Assert.Contains(
+            "10.19.171.220/32|172.19.0.2|80",
+            saved.OwnedRouteIdentities);
+    }
+
+    [Fact]
+    public async Task Stop_RemovesOwnedLearnedRoutes_BeforeClearingState()
+    {
+        // Normal stop must delete the coordinator-owned learned routes
+        // (the family store is memory-only; they would be orphaned) and
+        // only clear the state marker when deactivation succeeded.
+        string statePath = Path.Combine(
+            _dataDirectory,
+            "domain-intelligence-state.json");
+        DomainIntelligenceStateStore stateStore = new(statePath);
+
+        DomainFamilyStore familyStore = new(new DomainIntelligenceOptions());
+        var routeManager = new TrackingFakeRouteManager();
+        string serviceStatePath = Path.Combine(
+            _dataDirectory,
+            "runtime-state.json");
+        var stateRepository = new StateRepository(serviceStatePath);
+
+        var coordinator = new RouteDecisionCoordinator(
+            routeManager,
+            stateRepository,
+            familyStore,
+            stateStore,
+            null);
+
+        // Install a learned route, then verify the state store carries it.
+        Directory.CreateDirectory(_dataDirectory);
+        File.WriteAllText(serviceStatePath, System.Text.Json.JsonSerializer.Serialize(
+            new PathVeerState
+            {
+                Enabled = true,
+                Gateway = "172.19.0.2",
+                InterfaceIndex = 80
+            }));
+
+        RouteDecisionResult installed = await coordinator.RequestDirectRouteAsync(
+            new DirectRouteRequest(
+                "tamin.ir",
+                "account.tamin.ir",
+                System.Net.IPAddress.Parse("10.19.171.220"),
+                "domain-intelligence",
+                DateTimeOffset.UtcNow));
+
+        Assert.True(installed.Confirmed);
+        Assert.Single(
+            stateStore.Load().OwnedRouteIdentities,
+            identity => identity.Contains("10.19.171.220/32"));
+
+        DomainIntelligenceOptions options = new()
+        {
+            Enabled = true,
+            NrptEnabled = true,
+            ListenPort = ReserveFreeLoopbackPort(),
+            NrptFallbackDnsServer = "192.168.100.1"
+        };
+
+        RecordingNrptRunner runner = new();
+        DomainIntelligenceHostedService hostedService = BuildHostedService(
+            options,
+            stateStore,
+            runner,
+            coordinator);
+
+        CancellationTokenSource cts = new(TimeSpan.FromSeconds(30));
+        await hostedService.StartAsync(cts.Token);
+        await hostedService.StopAsync(cts.Token);
+
+        // The learned route was removed with the live configuration.
+        Assert.DoesNotContain(
+            routeManager.Routes,
+            r => r.DestinationPrefix == "10.19.171.220/32");
+        Assert.Empty(stateStore.Load().OwnedRouteIdentities);
+        Assert.False(stateStore.Load().NrptActive);
+    }
+
     private static DomainIntelligenceHostedService BuildHostedService(
         DomainIntelligenceOptions options,
         DomainIntelligenceStateStore stateStore,
-        INrptCommandRunner nrptRunner)
+        INrptCommandRunner nrptRunner,
+        RouteDecisionCoordinator? coordinator = null)
     {
         DomainFamilyStore familyStore = new(options);
-        var routeManager = new FakeRouteManager();
         var stateRepository = new StateRepository(Path.Combine(
             Path.GetTempPath(),
             "PathVeer.DomainIntelligenceCompositionTests",
             Guid.NewGuid().ToString("n"),
             "state.json"));
 
-        var coordinator = new RouteDecisionCoordinator(
-            routeManager,
+        coordinator ??= new RouteDecisionCoordinator(
+            new TrackingFakeRouteManager(),
             stateRepository,
             familyStore,
+            stateStore,
             null);
 
         var pipeline = new DomainClassificationPipeline(
@@ -304,21 +435,68 @@ public sealed class DomainIntelligenceCompositionTests : IDisposable
             NullLogger<DomainIntelligenceHostedService>.Instance);
     }
 
-    private sealed class FakeRouteManager : IRouteManager
+    /// <summary>
+    /// Reserves a free loopback port for the forwarder under test: binds
+    /// a socket to 127.0.0.1:0, records the assigned port, releases.
+    /// </summary>
+    private static int ReserveFreeLoopbackPort()
     {
+        System.Net.Sockets.TcpListener listener =
+            new(System.Net.IPAddress.Loopback, 0);
+
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+
+        return port;
+    }
+
+    /// <summary>
+    /// Tracking fake route manager (mirrors the Core.Tests fake): records
+    /// installs/deletes in an in-memory table so tests can observe the
+    /// coordinator's targeted mutations.
+    /// </summary>
+    private sealed class TrackingFakeRouteManager : IRouteManager
+    {
+        public List<SystemRoute> Routes { get; } = [];
+
         public Task<IReadOnlyList<SystemRoute>> GetIpv4RoutesAsync(
             CancellationToken cancellationToken = default) =>
-            Task.FromResult<IReadOnlyList<SystemRoute>>([]);
+            Task.FromResult<IReadOnlyList<SystemRoute>>([.. Routes]);
 
         public Task AddRoutesAsync(
             IReadOnlyCollection<ManagedRoute> routes,
-            CancellationToken cancellationToken = default) =>
-            Task.CompletedTask;
+            CancellationToken cancellationToken = default)
+        {
+            foreach (ManagedRoute route in routes)
+            {
+                Routes.RemoveAll(r =>
+                    r.DestinationPrefix == route.DestinationPrefix);
+
+                Routes.Add(new SystemRoute
+                {
+                    DestinationPrefix = route.DestinationPrefix,
+                    NextHop = route.Gateway,
+                    InterfaceIndex = route.InterfaceIndex,
+                    RouteMetric = route.Metric
+                });
+            }
+
+            return Task.CompletedTask;
+        }
 
         public Task DeleteRoutesAsync(
             IReadOnlyCollection<ManagedRoute> routes,
-            CancellationToken cancellationToken = default) =>
-            Task.CompletedTask;
+            CancellationToken cancellationToken = default)
+        {
+            foreach (ManagedRoute route in routes)
+            {
+                Routes.RemoveAll(r =>
+                    r.DestinationPrefix == route.DestinationPrefix);
+            }
+
+            return Task.CompletedTask;
+        }
     }
 
     /// <summary>
