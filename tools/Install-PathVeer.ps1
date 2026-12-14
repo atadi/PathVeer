@@ -224,6 +224,114 @@ function Test-PackageIntegrity {
     Write-Detail "$checked files verified against the package integrity manifest."
 }
 
+function Stop-InstalledTrayIfRunning {
+    # devsign.10 — TRAY QUIESCENCE LIFECYCLE (ported from the historically
+    # shipped installer; Phase 3E.3B regression fix).
+    #
+    # The installed Tray lives in %ProgramFiles%\PathVeer\Tray. When Repair /
+    # Upgrade / Uninstall runs, that directory's files are still
+    # memory-mapped by a RUNNING installed Tray, so any attempt to
+    # replace/remove them fails with AccessDenied / sharing violation — the
+    # proven devsign.9 Repair breakdown and the devsign.13 upgrade
+    # file-lock failure.
+    #
+    # We therefore quiesce every running process whose EXECUTABLE PATH
+    # resolves to the canonical installed Tray EXE before we mutate shared
+    # binaries. Policy:
+    #   * Identify by FULL executable path, not by process name. A developer
+    #     build running from C:\codespace\PathVeer\... must NEVER be killed.
+    #   * Prefer graceful, product-owned shutdown via the Tray's own named
+    #     exit event; bounded wait; then a path-scoped termination; then a
+    #     final verification that FAILS before any destructive swap if the
+    #     Tray persists. Never a blanket kill by process name.
+
+    $trayExe = Join-Path $TrayDir 'PathVeer.Tray.exe'
+    if (-not (Test-Path $trayExe)) {
+        return # not yet installed; nothing to quiesce
+    }
+
+    $canonicalPath = (Resolve-Path -LiteralPath $trayExe -ErrorAction SilentlyContinue).Path
+    if (-not $canonicalPath) { return }
+
+    $running = Get-CimInstance Win32_Process -Filter "Name = 'PathVeer.Tray.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            $p = $_.ExecutablePath
+            if ([string]::IsNullOrWhiteSpace($p)) { return $false }
+            try {
+                $resolved = (Resolve-Path -LiteralPath $p -ErrorAction SilentlyContinue).Path
+            } catch { return $false }
+            return $resolved -and ($resolved -eq $canonicalPath)
+        }
+
+    if (-not $running -or ($running.Count -eq 0)) {
+        return # no installed Tray running; proceed
+    }
+
+    Write-Step "Quiescing installed PathVeer Tray ($(@($running).Count) process(es))..."
+
+    # Bounded graceful wait: ask each to exit via its named event, then poll.
+    $graceSeconds = 8
+    $deadline = [DateTime]::UtcNow.AddSeconds($graceSeconds)
+
+    foreach ($proc in $running) {
+        try {
+            $evt = $null
+            try {
+                $evt = [System.Threading.EventWaitHandle]::OpenExisting(
+                    'Local\PathVeer.Tray.Exit')
+            } catch { $evt = $null }
+
+            if ($evt) {
+                try { $evt.Set() } finally { $evt.Dispose() }
+            }
+        } catch { # ignore; fall through to termination path
+        }
+    }
+
+    # Poll for the installed Tray processes to exit (bounded).
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $stillRunning = Get-CimInstance Win32_Process -Filter "Name = 'PathVeer.Tray.exe'" -ErrorAction SilentlyContinue |
+            Where-Object {
+                $p = $_.ExecutablePath
+                if ([string]::IsNullOrWhiteSpace($p)) { return $false }
+                try {
+                    $resolved = (Resolve-Path -LiteralPath $p -ErrorAction SilentlyContinue).Path
+                } catch { return $false }
+                return $resolved -and ($resolved -eq $canonicalPath)
+            }
+        if (-not $stillRunning -or (@($stillRunning).Count -eq 0)) {
+            return # graceful exit observed; safe to mutate
+        }
+        Start-Sleep -Milliseconds 500
+    }
+
+    # Bounded fallback: terminate only the path-scoped installed Tray processes.
+    Write-Detail "Graceful Tray exit not observed; terminating path-scoped processes."
+    foreach ($proc in $running) {
+        try {
+            $procObj = Get-Process -Id ([int]$proc.ProcessId) -ErrorAction SilentlyContinue
+            if ($procObj) { $procObj.Kill() }
+        } catch {
+            Write-Detail "Could not terminate Tray pid $($proc.ProcessId): $_"
+        }
+    }
+
+    # Final verification before destructive swap.
+    Start-Sleep -Seconds 1
+    $stillRunning = Get-CimInstance Win32_Process -Filter "Name = 'PathVeer.Tray.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            $p = $_.ExecutablePath
+            if ([string]::IsNullOrWhiteSpace($p)) { return $false }
+            try {
+                $resolved = (Resolve-Path -LiteralPath $p -ErrorAction SilentlyContinue).Path
+            } catch { return $false }
+            return $resolved -and ($resolved -eq $canonicalPath)
+        }
+    if ($stillRunning -and (@($stillRunning).Count -gt 0)) {
+        throw "Could not stop the installed PathVeer Tray ($(@($stillRunning).Count) still running). Aborting before replacing shared Tray binaries so no partial install is left behind."
+    }
+}
+
 function Install-Payload {
     param([string]$Directory)
 
@@ -730,6 +838,10 @@ function Invoke-Install {
     # 3. Then the current service, so binaries are replaceable.
     Write-ProgressRecord -Stage 'StoppingService' -Message 'Stopping PathVeer service...'
     Stop-ServiceAndVerify -Name $ServiceName -Label 'PathVeer'
+
+    # 3b. Quiesce the installed Tray (path-scoped) BEFORE the destructive
+    # binary swap — the proven file-lock failure (devsign.9/devsign.13).
+    Stop-InstalledTrayIfRunning
 
     # 4. Replace binaries.
     Write-ProgressRecord -Stage 'Installing' -Message 'Installing PathVeer binaries...'
