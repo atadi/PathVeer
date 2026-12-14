@@ -32,6 +32,7 @@ using PathVeer.Service.Operations;
 using PathVeer.Service.Persistence;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 
 namespace PathVeer.Service;
 
@@ -179,8 +180,17 @@ public static class ServiceCompositionRoot
         // WireGuard-provided DNS is picked up automatically).
         services.AddSingleton<Func<IPEndPoint?>>(new Func<IPEndPoint?>(() => null));
 
+        // Hosted-service registration (Phase 3E.3B live finding): a bare
+        // AddSingleton does NOT surface IHostedService, so the host never
+        // started the domain-intelligence lifecycle (activation silently
+        // no-op'd on the first live attempt). Register the SAME instance
+        // under IHostedService as well; the concrete registration stays
+        // for composition tests and the hosted service's own diagnostics.
         services.AddSingleton<
             PathVeer.Service.Domains.DomainIntelligenceHostedService>();
+        services.AddSingleton<IHostedService>(
+            serviceProvider => serviceProvider.GetRequiredService<
+                PathVeer.Service.Domains.DomainIntelligenceHostedService>());
 
         // Explicit upstream proxy policy for PathVeer's own outbound HTTP        // clients (prefix downloads, prefix update checks, Cloud
         // enrollment/heartbeat). Absent configuration means System mode —

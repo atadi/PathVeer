@@ -8,6 +8,7 @@ using PathVeer.Service;
 using PathVeer.Service.Domains;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -146,6 +147,27 @@ public sealed class DomainIntelligenceCompositionTests : IDisposable
         Assert.Same(
             provider.GetRequiredService<IRouteDecisionCoordinator>(),
             injected);
+    }
+
+    [Fact]
+    public void HostedService_IsRegisteredAsIHostedService()
+    {
+        // Regression guard (Phase 3E.3B live finding): a bare
+        // AddSingleton does NOT surface IHostedService, so the HOST never
+        // started the domain-intelligence lifecycle — activation
+        // silently no-op'd on the operator host while component-level
+        // tests stayed green. The host's hosted-service enumeration must
+        // include it.
+        using ServiceProvider provider = BuildProvider(
+            new Dictionary<string, string?>());
+
+        System.Type[] hostedServiceTypes = provider
+            .GetServices<IHostedService>()
+            .Select(s => s.GetType())
+            .ToArray();
+
+        Assert.Contains(hostedServiceTypes, type =>
+            type == typeof(DomainIntelligenceHostedService));
     }
 
     [Fact]
