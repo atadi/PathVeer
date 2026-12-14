@@ -299,13 +299,6 @@ public sealed class DnsForwarderServer : IAsyncDisposable
         byte[]? upstreamResponse,
         CancellationToken stopping)
     {
-        _logger?.LogInformation(
-            "DNS forwarder disposition: pipeline={PipelineState} " +
-            "upstreamResponse={HasResponse} question={Question}",
-            _pipeline is not null ? "wired" : "NULL",
-            upstreamResponse is not null,
-            queryMessage.QuestionName);
-
         if (upstreamResponse is null)
         {
             _logger?.LogDebug(
