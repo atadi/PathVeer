@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using Microsoft.Extensions.Logging;
 using PathVeer.Core.Domains.DnsWire;
 using PathVeer.Core.Networking;
 
@@ -40,6 +41,7 @@ public sealed class DomainClassificationPipeline
     private readonly IManualDomainOverrideSource? _manualOverrides;
     private readonly DomainIntelligenceOptions _options;
     private readonly Func<DateTimeOffset> _clock;
+    private readonly ILogger<DomainClassificationPipeline>? _logger;
 
     /// <summary>
     /// The family store this pipeline classifies into (single
@@ -54,7 +56,8 @@ public sealed class DomainClassificationPipeline
         IRouteDecisionCoordinator coordinator,
         DomainIntelligenceOptions options,
         IManualDomainOverrideSource? manualOverrides = null,
-        Func<DateTimeOffset>? clock = null)
+        Func<DateTimeOffset>? clock = null,
+        ILogger<DomainClassificationPipeline>? logger = null)
     {
         _publicSuffix = publicSuffix;
         _store = store;
@@ -63,6 +66,7 @@ public sealed class DomainClassificationPipeline
         _options = options;
         _manualOverrides = manualOverrides;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _logger = logger;
     }
 
     public enum ResponseDisposition
@@ -133,6 +137,16 @@ public sealed class DomainClassificationPipeline
         bool hasDomestic = ipv4.Any(a => _safety.GetEffectiveCountryPrefixes()
             .Any(n => n.Contains(a.Address) && n.PrefixLength > 0));
         bool hasIntranet = ipv4.Any(a => IsPrivateIntranet(a.Address));
+
+        _logger?.LogInformation(
+            "Domain classification: family={Family} answers={AnswerCount} " +
+            "countryPrefixes={PrefixCount} hasDomestic={HasDomestic} " +
+            "hasIntranet={HasIntranet}",
+            family,
+            ipv4.Count,
+            _safety.GetEffectiveCountryPrefixes().Count,
+            hasDomestic,
+            hasIntranet);
 
         if (hasDomestic)
         {
