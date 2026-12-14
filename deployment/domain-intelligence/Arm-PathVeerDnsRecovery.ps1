@@ -89,14 +89,22 @@ $bootTrigger.Delay = 'PT90S'
 
 # Service Control Manager crash/termination events (any service; the
 # recovery script is a bounded no-op when PathVeer is not involved).
+# pwsh 7 note: the trigger object is built as a client-only CIM
+# instance of MSFT_TaskEventTrigger (Activator.CreateInstance over a
+# CimClass is not supported in PowerShell 7).
 $crashTriggerClass = Get-CimClass -ClassName MSFT_TaskEventTrigger `
     -Namespace Root/Microsoft/Windows/TaskScheduler
 
-$crashTrigger = [System.Activator]::CreateInstance($crashTriggerClass)
-$crashTrigger.Enabled = $true
-$crashTrigger.Subscription = @"
-<QueryList><Query Id="0" Path="System"><Select Path="System">*[System[Provider[@Name='Service Control Manager'] and (EventID=7031 or EventID=7034)]]</Select></Query></QueryList>
-"@
+$crashTrigger = New-CimInstance `
+    -CimClass $crashTriggerClass `
+    -ClientOnly `
+    -Property @{
+        Enabled = $true
+        Subscription =
+            "<QueryList><Query Id=`"0`" Path=`"System`">" +
+            "<Select Path=`"System`">*[System[Provider[@Name='Service Control Manager'] " +
+            "and (EventID=7031 or EventID=7034)]]</Select></Query></QueryList>"
+    }
 
 $periodicTrigger = New-ScheduledTaskTrigger -Once -At (
     (Get-Date).AddMinutes(15)) -RepetitionInterval (
