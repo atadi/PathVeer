@@ -273,6 +273,70 @@ public sealed class RouteDecisionCoordinator(
     }
 
     /// <summary>
+    /// Removes ALL routes this coordinator (or a previous run, via the
+    /// persisted identities) installed and has not yet removed. Used on
+    /// the normal stop path: the family store is memory-only, so learned
+    /// routes cannot be maintained after a restart — leaving them would
+    /// orphan them. Only tracked identities are deleted; manual and
+    /// country-prefix routes are never touched.
+    /// </summary>
+    public async Task<int> RemoveAllOwnedRoutesAsync(
+        CancellationToken cancellationToken = default)
+    {
+        EnsureOwnedRoutesLoaded();
+
+        if (_ownedInstalls.IsEmpty)
+        {
+            return 0;
+        }
+
+        try
+        {
+            IReadOnlyList<SystemRoute> effective =
+                await _routeManager.GetIpv4RoutesAsync(cancellationToken);
+
+            List<ManagedRoute> routes = effective
+                .Where(r => _ownedInstalls.ContainsKey(Identity(r)))
+                .Select(r => new ManagedRoute
+                {
+                    DestinationPrefix = r.DestinationPrefix,
+                    Gateway = r.NextHop,
+                    InterfaceIndex = r.InterfaceIndex,
+                    Metric = r.RouteMetric
+                })
+                .ToList();
+
+            if (routes.Count == 0)
+            {
+                return 0;
+            }
+
+            await _routeManager.DeleteRoutesAsync(routes, cancellationToken);
+
+            foreach (ManagedRoute route in routes)
+            {
+                _ownedInstalls.TryRemove(route.Identity, out _);
+            }
+
+            PersistOwnedRoutes();
+
+            _logger?.LogInformation(
+                "Removed {Count} owned learned route(s) on shutdown.",
+                routes.Count);
+
+            return routes.Count;
+        }
+        catch (Exception exception)
+        {
+            _logger?.LogWarning(
+                exception,
+                "Owned learned-route cleanup on shutdown failed; the next " +
+                "start's recovery pass retries (persisted identities).");
+            return 0;
+        }
+    }
+
+    /// <summary>
     /// Bounded sweep (invoked periodically by the hosted service — never
     /// a full reconcile):
     /// 1. invalidates confirmations and coordinator-owned routes when the
