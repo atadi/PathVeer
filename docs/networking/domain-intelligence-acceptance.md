@@ -1,19 +1,28 @@
 # Domain Intelligence — Consolidated Final Live Acceptance (Phase 3E.3C)
 
-**NOT EXECUTED in Phase 3E.3B.2.** Execute only with the Architect's
-explicit next-phase authorization. This is the single authoritative
-procedure for the final live Automatic Domain Intelligence acceptance.
+**NOT EXECUTED in Phase 3E.3B.2/3E.3C.1.** Execute only with the
+Architect's explicit next-phase authorization. This is the single
+authoritative procedure for the final live Automatic Domain Intelligence
+acceptance; it reuses all Phase 3E.3C acceptance requirements.
 
-Preconditions: `1.0.0-devsign.15` installer approved and verified
-(SHA-256 pinned), Domain Intelligence disabled by default, independent
-watchdog infrastructure shipped by the installer, recovery scripts
-available, Tamin custom routes preserved.
+Preconditions: **`1.0.0-devsign.16`** installer approved and verified
+(SHA-256 pinned; immutable — never overwrite devsign.14/15), Domain
+Intelligence disabled by default, independent watchdog infrastructure
+shipped by the installer (now with automatic task startup + readiness
+verification and restart-on-failure supervision), recovery scripts
+available, Tamin custom routes preserved, and the **compatible original
+WireGuard `wire` profile** established by the operator
+(`docs/networking/domain-intelligence-compatibility.md`).
 
 ## Procedure (20 steps, in order)
 
-1. **Operator establishes WireGuard connectivity.** The operator
-   switches their client themselves; no automatic VPN switching. Verify
-   the WireGuard tunnel adapter is Up and note the adapter DNS servers.
+1. **Operator establishes the compatible WireGuard `wire` profile.**
+   The operator switches their client themselves; no automatic VPN
+   switching. Verify actual adapter identity (`wire`, WireGuard Tunnel),
+   DNS servers (1.1.1.1/1.0.0.1), no `Block DNS …` WFP filters, and
+   that SharedAccess/Hyper-V/WSL/Docker remain untouched. NOTE: the
+   `ZoogVPNWireguard` profile is incompatible (loopback :53 blocked) —
+   3E.3C's activation gate correctly refused takeover there.
 2. **Verify loopback DNS delivery and current upstream DNS.** Run the
    controlled UDP+TCP loopback:53 listener matrix (from 3E.3B.1):
    `127.0.0.1`/`127.0.0.2` on port 53 plus a high-port control; confirm
@@ -27,16 +36,19 @@ available, Tamin custom routes preserved.
    registration (preserved in place), Service recovery settings, NRPT
    snapshot, and the recorded custom-route identities. Retain
    devsign.14 for rollback.
-4. **Upgrade to the approved devsign.15 installer.** Verify installer
+4. **Upgrade to the approved devsign.16 installer.** Verify installer
    SHA-256, Authenticode signature and package manifest BEFORE run;
    quiesce Service/Tray per the installer; verify version + embedded
    commit, config/registration preservation, and that the watchdog task
-   is deployed + armed by the installer.
+   is deployed, **started and readiness-verified** by the installer
+   (fresh heartbeat; accurate warning if readiness is absent).
 5. **Verify independent watchdog readiness.** Task `PathVeerDnsRecovery`
-   State=Ready, SYSTEM/Highest, boot + crash-event + periodic triggers;
-   fresh heartbeat (`domain-intelligence-watchdog.heartbeat`); no
-   quarantine lock; one-shot pass is a bounded no-op; scripts deployed
-   with protected ACL.
+   State=Running, SYSTEM/Highest, boot + crash-event + **1-minute**
+   re-arm triggers, **RestartCount=3 / RestartInterval=PT1M**; fresh
+   heartbeat; no quarantine lock; one-shot pass is a bounded no-op
+   (3E.3C.1 correction: no `Count` failure); scripts deployed with
+   protected ACL. Also verify the Service still refuses NRPT activation
+   when readiness is absent (fail-closed heartbeat gate).
 6. **Activate Domain Intelligence.** Enable with the supported config
    (`Enabled=true`, `NrptEnabled=true`, `ListenPort=53`), restart the
    Service. Confirm ordered logs: resolver binds UDP+TCP loopback:53 →
@@ -113,3 +125,15 @@ available, Tamin custom routes preserved.
 - Any material defect → restore connectivity first, report the defect;
   do not expand implementation scope.
 - Emergency recovery command: `docs/networking/domain-intelligence-recovery.md`.
+
+## Phase 3E.3C.1 corrections carried into this sequence
+
+- One-shot recovery StrictMode `Count` defect fixed and isolated-fixture
+  tested (22/22); no live catch-all policy created for testing.
+- Installer now starts the watchdog task and verifies a fresh heartbeat;
+  repeated deployment idempotent; DI still disabled by default.
+- Watchdog supervision: restart-on-failure (3 × 1 min) + 1-minute
+  re-arm replacing the 15-minute-only safeguard; targets still unmeasured.
+- devsign.16 is immutable; devsign.15 retained for rollback.
+- Compatible-profile preflight uses the established 3E.3B.1 controlled
+  diagnostic listener test; no full packet-capture reinvestigation.

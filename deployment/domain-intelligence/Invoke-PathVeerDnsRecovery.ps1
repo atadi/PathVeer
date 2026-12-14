@@ -29,6 +29,8 @@
 #              heartbeat; Task Scheduler supervises (boot trigger,
 #              crash events, periodic re-arm).
 #   -Force     emergency removal regardless of health/state.
+#   -LibraryOnly loads functions only (isolated test fixtures); no
+#              recovery pass, no watchdog loop, no task execution.
 #
 # Logging: %ProgramData%\PathVeer\logs\dns-recovery.log (size-capped).
 
@@ -45,7 +47,10 @@ param(
     # Emergency removal regardless of health/state.
     [switch]$Force,
     [int]$ProbeTimeoutMs = 1000,
-    [int]$FailureThreshold = 3
+    [int]$FailureThreshold = 3,
+    # Load functions only (isolated test harness dot-sources with this
+    # switch); never used by the armed task or normal operation.
+    [switch]$LibraryOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -94,7 +99,13 @@ function Write-WatchdogHeartbeat {
 }
 
 function Get-OwnedRules {
-    return @(Get-DnsClientNrptRule -ErrorAction Stop |
+    # The unary comma prevents PowerShell from unrolling the collection
+    # into the pipeline: zero rules yields an EMPTY ARRAY (not $null),
+    # one rule yields a one-element array, many rules a full array.
+    # Otherwise Set-StrictMode -Version Latest makes `$owned.Count`
+    # throw "The property 'Count' cannot be found on this object" for
+    # the zero-rule case (Phase 3E.3C live finding).
+    return ,@(Get-DnsClientNrptRule -ErrorAction Stop |
         Where-Object { $_.DisplayName -eq $Marker })
 }
 
@@ -271,12 +282,16 @@ function Test-RecoveryNeeded {
 # ---------------------------------------------------------------------------
 # One-shot mode: bounded, idempotent, safe for boot/event/periodic triggers.
 # ---------------------------------------------------------------------------
-if (-not $Watch) {
+if (-not $Watch -and -not $LibraryOnly) {
     Write-RecoveryLog "Recovery pass started (pid $PID, one-shot)."
     try {
         $reason = Test-RecoveryNeeded
         if ($reason) {
-            $null = Invoke-RecoveryPass -Reason $reason
+            $recovered = Invoke-RecoveryPass -Reason $reason
+            if (-not $recovered) {
+                Write-RecoveryLog 'Recovery pass could not remove all owned rules.'
+                exit 1
+            }
         }
         else {
             Write-RecoveryLog 'No verified resolver failure; nothing to do.'
@@ -293,6 +308,10 @@ if (-not $Watch) {
 # Watchdog mode: continuous ~1.5 s supervision, heartbeat every ~5 s.
 # Task Scheduler (boot / crash-event / periodic) is the supervisor.
 # ---------------------------------------------------------------------------
+if (-not $Watch) {
+    # Library-only load: no task loop, no process-level side effects.
+    return
+}
 Write-RecoveryLog "Watchdog started (pid $PID, cadence 1.5s, threshold $FailureThreshold)."
 Write-WatchdogHeartbeat
 $lastHeartbeat = [DateTime]::UtcNow
@@ -355,8 +374,7 @@ try {
                 # against the marker; log stale ownership for the Service's
                 # startup recovery pass (never modifies unrelated rules).
                 if ($active) {
-                    $ownedNow = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue |
-                        Where-Object { $_.DisplayName -eq $Marker })
+                    $ownedNow = Get-OwnedRules
                     if ($ownedNow.Count -eq 0) {
                         Write-RecoveryLog 'State marker active but no owned NRPT rule present (stale ownership); Service startup recovery will reconcile.'
                     }

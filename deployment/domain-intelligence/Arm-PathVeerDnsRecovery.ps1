@@ -7,7 +7,13 @@
 #   - at system start (30 s delay: lets services settle);
 #   - whenever any service crashes or terminates unexpectedly
 #     (System log, Service Control Manager, events 7031/7034);
-#   - every 15 minutes (re-arm safeguard if the watchdog dies).
+#   - every 1 minute (bounded re-arm safeguard if the watchdog dies);
+#   - automatically on task failure (restart every 1 minute, up to 3).
+#
+# The 15-minute periodic trigger formerly used here was NOT a bounded
+# recovery safeguard for an unexpected watchdog termination; the
+# 1-minute repetition + restart-on-failure settings close that gap
+# (Phase 3E.3C.1). Timing targets are NOT claimed as measured.
 #
 # The task supervises a lightweight watchdog LOOP (~1.5 s local UDP
 # health probes, 5 s heartbeat) — it is NOT a resident PathVeer
@@ -114,14 +120,16 @@ $crashTrigger = New-CimInstance `
     }
 
 $periodicTrigger = New-ScheduledTaskTrigger -Once -At (
-    (Get-Date).AddMinutes(15)) -RepetitionInterval (
-    [TimeSpan]::FromMinutes(15))
+    (Get-Date).AddMinutes(1)) -RepetitionInterval (
+    [TimeSpan]::FromMinutes(1))
 
 $principalAccount = New-ScheduledTaskPrincipal -UserId 'SYSTEM' `
     -LogonType ServiceAccount -RunLevel Highest
 
 $settings = New-ScheduledTaskSettingsSet `
     -ExecutionTimeLimit ([TimeSpan]::Zero) `
+    -RestartCount 3 `
+    -RestartInterval ([TimeSpan]::FromMinutes(1)) `
     -MultipleInstances IgnoreNew `
     -StartWhenAvailable `
     -DontStopIfGoingOnBatteries `
@@ -136,5 +144,5 @@ Register-ScheduledTask `
     -Description ('PathVeer independent DNS watchdog: ~1.5s local resolver health probes; removes ONLY PathVeer-owned NRPT rules on verified failure. Never touches adapter DNS or unrelated rules.') `
     -Force | Out-Null
 
-"Task '$TaskName' registered (SYSTEM watchdog; boot + service-crash events + 15 min re-arm)."
+"Task '$TaskName' registered (SYSTEM watchdog; boot + service-crash events + 1 min re-arm + restart-on-failure)."
 "Armed BEFORE the next Domain Intelligence DNS activation — this is required."

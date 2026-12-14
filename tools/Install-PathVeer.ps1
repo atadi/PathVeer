@@ -923,10 +923,10 @@ function Invoke-Install {
         Write-ProgressRecord -Stage 'ArmingWatchdog' -Message 'Arming independent DNS watchdog...'
         try {
             & $recoveryInstaller -SourceDirectory $RecoveryScriptDirectory
-            Write-Detail 'Independent DNS watchdog armed (SYSTEM, boot + crash events + periodic re-arm).'
+            Write-Detail 'Independent DNS watchdog armed, started and readiness-verified (SYSTEM, boot + crash events + 1 min re-arm + restart-on-failure).'
         }
         catch {
-            Write-Warning "Independent DNS watchdog could not be armed: $($_.Exception.Message). NRPT activation will be refused until the watchdog is ready."
+            Write-Warning "Independent DNS watchdog readiness could NOT be established: $($_.Exception.Message). NRPT activation will be refused by the Service until the watchdog is ready."
         }
     }
     else {

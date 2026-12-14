@@ -45,7 +45,8 @@ mechanism is a **lightweight watchdog loop supervised by Task Scheduler**:
 |---|---|
 | Task | `PathVeerDnsRecovery`, principal SYSTEM/ServiceAccount/Highest, `MultipleInstances=IgnoreNew`, unlimited execution (`PT0S`) |
 | Action | `powershell.exe … -File Invoke-PathVeerDnsRecovery.ps1 -Watch` |
-| Triggers (secondary safeguards) | boot (+30 s), SCM crash/termination events 7031/7034, every 15 min (re-arm if the watchdog dies) |
+| Triggers | boot (+30 s), SCM crash/termination events 7031/7034, **every 1 minute** (bounded re-arm if the watchdog dies) |
+| Restart on failure | `RestartCount=3`, `RestartInterval=PT1M` (Task Scheduler restarts a failed watchdog within ~1 min) |
 | Scripts | `deployment/domain-intelligence/` — deployed by the installer to `%ProgramData%\PathVeer\recovery\` with protected ACL (SYSTEM + Administrators full, ordinary users read-only) |
 | Heartbeat | `%ProgramData%\PathVeer\domain-intelligence-watchdog.heartbeat`, touched every ~5 s (UTC timestamp only) |
 | Cadence | ~1.5 s while policy is active; 1 s probe timeout; 3 consecutive failures (~4.5 s) before recovery |
@@ -81,6 +82,36 @@ activation/recovery (quarantine re-check) and normal teardown are
 handled; the quarantine lock is NEVER cleared by the Service — only an
 explicit operator-controlled reactivation clears it.
 
+## 2a. Watchdog supervision (Phase 3E.3C.1)
+
+A registered-but-not-running watchdog was acceptable to no one: the
+installer now **starts the task and verifies a fresh heartbeat** before
+reporting success (bounded ~15 s wait; accurate failure reporting if
+readiness is absent). Repeated deployment is idempotent
+(`MultipleInstances=IgnoreNew`, no duplicate watchdog processes).
+
+**Supervision gap found and closed:** the 3E.3C task had
+`RestartCount=0`, no restart interval and only a 15-minute re-arm —
+an unexpected watchdog termination could leave an active owned NRPT
+policy for up to 15 minutes without bounded recovery protection.
+Current settings: restart-on-failure (3 × 1 min) + 1-minute periodic
+re-arm + boot/crash-event triggers. Watchdog-process death re-arm is
+therefore bounded to ~1 minute; the ≤5 s / ≤10 s targets apply to
+resolver-failure detection and DNS restoration by the RUNNING watchdog
+and remain **unmeasured until live tests**. A stale heartbeat cannot
+authorize fresh activation (the Service's heartbeat gate fails closed),
+so a dead watchdog cannot silently permit DNS takeover.
+
+**One-shot recovery correction (3E.3C.1):** `Get-OwnedRules` now returns
+an explicit collection (`return ,@(…)`) so zero/one/many rules are all
+safe under `Set-StrictMode -Version Latest` (previously zero rules
+produced `$null` → `The property 'Count' cannot be found on this
+object`, exit 1). One-shot now exits 1 when a removal fails. A
+`-LibraryOnly` switch allows isolated fixture tests:
+`tools\certification\Test-PathVeerDnsRecovery.ps1` covers zero/one/many
+owned rules, unrelated-rule preservation, idempotency, exit semantics
+and StrictMode — no live NRPT policies are created.
+
 ## 3. Recovery behavior and targets
 
 On verified resolver failure (or Service termination detected via SCM
@@ -113,7 +144,7 @@ failed restart; uninstall disarms the task.
 | Unexpected Service termination | SCM status (fast) + local probe failure → recovery within target |
 | Resolver failure with Service Running | Local probe (SCM "Running" is insufficient) → 3 consecutive failures → recovery |
 | Failed Service restart | Boot/crash-event/periodic task triggers; no dependency on PathVeer startup |
-| Watchdog failure | Task Scheduler boot/crash-event/periodic re-arm; one-shot passes remain idempotent |
+| Watchdog failure | Restart-on-failure (3 × 1 min) + 1-minute periodic re-arm + boot/crash-event triggers; stale heartbeat blocks fresh activation |
 | System restart | Boot trigger (+30 s) re-arms watchdog; heartbeat gate before activation |
 | Uninstall | Installer disarms the task; owned rules cleaned by teardown/recovery |
 | Concurrent activation & recovery | Marker-scoped idempotent Add/Get/Remove, bounded verification retries, quarantine re-check |
