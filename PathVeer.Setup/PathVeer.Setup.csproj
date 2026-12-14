@@ -42,6 +42,17 @@
     <EmbeddedResource Include="..\tools\Install-PathVeer.ps1">
       <LogicalName>PathVeer.Setup.Resources.Install-PathVeer.ps1</LogicalName>
     </EmbeddedResource>
+    <!-- Phase 3E.3B.2: independent DNS watchdog recovery infrastructure,
+         deployed (protected ACL) by the installer at install time. -->
+    <EmbeddedResource Include="..\deployment\domain-intelligence\Invoke-PathVeerDnsRecovery.ps1">
+      <LogicalName>PathVeer.Setup.Resources.Invoke-PathVeerDnsRecovery.ps1</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\deployment\domain-intelligence\Arm-PathVeerDnsRecovery.ps1">
+      <LogicalName>PathVeer.Setup.Resources.Arm-PathVeerDnsRecovery.ps1</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\deployment\domain-intelligence\Install-PathVeerDnsRecovery.ps1">
+      <LogicalName>PathVeer.Setup.Resources.Install-PathVeerDnsRecovery.ps1</LogicalName>
+    </EmbeddedResource>
     <!-- Product icon: embed so the single-file Setup EXE shows the PathVeer
          brand in its title bar and (via ApplicationIcon) in Explorer. -->
     <EmbeddedResource Include="..\PathVeer.Tray\tray-icon.ico">

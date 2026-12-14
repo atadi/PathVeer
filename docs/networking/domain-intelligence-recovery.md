@@ -1,140 +1,157 @@
-# Domain Intelligence — DNS Recovery Design (Phase 3E.3A)
+# Domain Intelligence — Deterministic DNS Selection & Independent Recovery
+(Phase 3E.3B.2)
 
-This document specifies how Windows name resolution is protected when the
-PathVeer Service stops operating while PathVeer-owned NRPT policy is
-active. It complements `docs/networking/domain-intelligence.md`
-(architecture) and `docs/networking/domain-intelligence-validation.md`
-(the controlled live validation sequence).
+Complements `docs/networking/domain-intelligence.md` (architecture) and
+`docs/networking/domain-intelligence-acceptance.md` (the consolidated
+3E.3C live acceptance procedure).
 
-**Nothing in this phase activates DNS policy or arms the task.** The
-recovery task MUST be armed BEFORE the first NRPT activation of the next
-phase.
+**Nothing in this phase activates DNS policy or arms the watchdog on the
+operator's live host.** The watchdog task must be armed BEFORE the first
+NRPT activation of the next phase.
 
-## Failure coverage matrix
+## 1. Deterministic NRPT policy
 
-| Failure | Mechanism | Layer |
-|---|---|---|
-| Normal shutdown | Deactivation removes owned NRPT rules BEFORE the resolver stops; activation marker cleared | 1 (Service, in-process) |
-| Resolver startup failure (NRPT never activated) | Windows DNS untouched — feature stays off for that run | — (never activated) |
-| Resolver failure while the Service runs | (Live-test item) Windows DNS client failover to the rule's fallback nameserver; Service logs + next sweep | 2 (NRPT rule fallback) |
-| Unexpected Service termination (crash) | Rule fallback nameserver keeps DNS working immediately; recovery task removes the stale rule within ≤ 15 min (usually seconds after the crash event) | 2 + 3 |
-| Failed Service restart (repeated crash) | Recovery task: rules exist + service not Running → removed | 3 |
-| Interrupted activation (crash mid-activation) | Activation is idempotent on restart; if the feature is disabled afterwards, the startup recovery pass removes orphaned owned rules | 1 + 3 |
-| Computer restart | Boot trigger of the recovery task + the rule's fallback nameserver during the gap | 2 + 3 |
-| Feature disable (config) | Startup recovery pass removes orphaned owned rules before anything else | 1 |
-| Application uninstall | The installer removes owned rules by marker (documented manual command until the installer hook ships); the recovery task remains as a safety net and can be removed with `-Disarm` | 3 + manual |
+The managed catch-all rule (`Namespace "."`, display name
+`PathVeer Domain Intelligence (managed)`) carries **exactly one
+nameserver: `127.0.0.1`**:
 
-## Layer 2 — fallback nameserver inside the owned NRPT rule
-
-The owned catch-all rule carries `127.0.0.1` FIRST and the operator's
-previous DNS server as a fallback (`@('127.0.0.1','<previous>')`):
-
-- **Documented Windows behavior:** the Windows DNS Client sends queries
-  for the matched namespace to the rule's nameservers and **fails over
-  to the next nameserver when the current one fails or times out**.
-  When the local resolver dies, resolution continues through the
-  fallback without any extra process.
-- **Assumption requiring live testing (validation step 10):** whether
-  the fallback ever receives queries while the primary (127.0.0.1) is
-  healthy, and how quickly Windows reorders after failures. If healthy
-  operation leaks queries to the fallback, classification misses some
-  requests (no routes learned for them) — a coverage limitation, not a
-  failure. The validation sequence measures this explicitly.
-- **Known limitation (stale fallback):** the fallback is captured at
-  activation time. If the VPN later provides a DIFFERENT DNS server,
-  queries that bypass to the fallback use the stale server until
-  re-activation. The primary path (local resolver) follows the current
-  adapter DNS automatically; only the fallback is static. Documented
-  honestly; a live-rule refresh is a candidate future correction if the
-  validation step shows material impact.
-
-## Layer 3 — independent Task Scheduler recovery
-
-Files (committed, NOT installed or armed in this phase):
-
-- `deployment/domain-intelligence/Invoke-PathVeerDnsRecovery.ps1`
-- `deployment/domain-intelligence/Arm-PathVeerDnsRecovery.ps1`
-
-### Behavior
-
-1. Enumerates NRPT rules and selects ONLY rules whose `DisplayName`
-   matches the PathVeer ownership marker
-   (`PathVeer Domain Intelligence (managed)`).
-2. If no owned rules exist → bounded no-op.
-3. If the PathVeer Service is `Running` → no-op (healthy activation is
-   never fought).
-4. If the Service is `StartPending` → defer to the next trigger.
-5. Otherwise (stopped, crashed, not installed) → removes ONLY the
-   marker-matched rules, verifies removal, and logs to
-   `%ProgramData%\PathVeer\logs\dns-recovery.log` (size-capped).
-6. Adapter DNS is never modified; unrelated NRPT rules are never
-   touched; the state file is read (if readable) for forensics only —
-   recovery never depends on it.
-
-### Triggers (armed task, runs as SYSTEM, 5-minute execution cap,
-single-instance)
-
-- At system start (90 s delay).
-- On Service Control Manager events 7031/7034 (service crash/termination —
-  any service; the script is a no-op when PathVeer is not involved).
-- Every 15 minutes (catch-all for missed triggers).
-
-### Arming / disarming (elevated)
-
-```powershell
-# ARM (required before the first DNS activation):
-.\deployment\domain-intelligence\Arm-PathVeerDnsRecovery.ps1
-
-# Status / one manual run / disarm:
-.\deployment\domain-intelligence\Arm-PathVeerDnsRecovery.ps1 -Status
-.\deployment\domain-intelligence\Arm-PathVeerDnsRecovery.ps1 -RunNow
-.\deployment\domain-intelligence\Arm-PathVeerDnsRecovery.ps1 -Disarm
+```
+Add-DnsClientNrptRule -Namespace '.' -NameServers @('127.0.0.1') ...
 ```
 
-### Emergency manual recovery (works even with no task, no service)
+Why: Phase 3E.3B.1 proved that a secondary ordinary nameserver can
+become the Windows DNS Client's preferred server after primary outages,
+silently bypassing the classification pipeline. Deterministic coverage
+requires a single nameserver; crash safety is provided by the watchdog
+below, NOT by a fallback. Unrelated NRPT rules (corporate/VPN),
+more-specific namespaces, adapter DNS settings and the
+`NrptFallbackDnsServer` config key (deprecated, ignored) are untouched.
+An existing non-owned `"."` rule is an incompatible catch-all —
+activation refuses it.
+
+Ownership: every owned rule carries the marker display name; removal
+(`Remove-DnsClientNrptRule -Name <rule GUID> -Force`, with a
+`-Namespace` fallback for older builds) is marker-scoped and idempotent.
+The rule Name (GUID) is read from the normalized
+`Select-Object Name, Namespace, NameServers, DisplayName |
+ConvertTo-Json` projection and parsed with `System.Text.Json`.
+
+## 2. Independent watchdog architecture
+
+Task Scheduler has no native 1-second recurring trigger, so the primary
+mechanism is a **lightweight watchdog loop supervised by Task Scheduler**:
+
+| Element | Detail |
+|---|---|
+| Task | `PathVeerDnsRecovery`, principal SYSTEM/ServiceAccount/Highest, `MultipleInstances=IgnoreNew`, unlimited execution (`PT0S`) |
+| Action | `powershell.exe … -File Invoke-PathVeerDnsRecovery.ps1 -Watch` |
+| Triggers (secondary safeguards) | boot (+30 s), SCM crash/termination events 7031/7034, every 15 min (re-arm if the watchdog dies) |
+| Scripts | `deployment/domain-intelligence/` — deployed by the installer to `%ProgramData%\PathVeer\recovery\` with protected ACL (SYSTEM + Administrators full, ordinary users read-only) |
+| Heartbeat | `%ProgramData%\PathVeer\domain-intelligence-watchdog.heartbeat`, touched every ~5 s (UTC timestamp only) |
+| Cadence | ~1.5 s while policy is active; 1 s probe timeout; 3 consecutive failures (~4.5 s) before recovery |
+| Quarantine | `%ProgramData%\PathVeer\domain-intelligence-recovery.lock` (reason, UTC time, exact removed rule names) |
+| Log | `%ProgramData%\PathVeer\logs\dns-recovery.log` (size-capped; reason/state only, no browsing data) |
+
+**Health probe (local, upstream-independent):** the watchdog sends a TXT
+query for `health.pathveer.local` with a random transaction ID over a
+CONNECTED UDP socket to `127.0.0.1:53`. The PathVeer forwarder answers
+it LOCALLY (before forwarding/classification) with a deterministic TXT
+answer carrying the identity marker `pathveer-resolver-health-v1`:
+`DnsResolverHealthProbe` in Core generates and verifies the exchange.
+Verification requires: matching transaction ID, QR flag, QD/AN counts,
+question correspondence, exact marker, and the connected source
+endpoint. An intercepted/foreign DNS response (e.g. sing-box
+`hijack-dns`) cannot produce the marker → probe fails. The probe never
+touches upstream DNS or Internet, never establishes family trust and
+never creates routes. An ordinary upstream DNS failure therefore cannot
+be mistaken for resolver-process failure.
+
+**Activation gates (Service-side, all mandatory before NRPT activation):**
+1. no quarantine lock (`LoadRecoveryLock()` returns null);
+2. fresh watchdog heartbeat (`IsWatchdogReady(10 s)`);
+3. genuine local health-probe answer (`DnsResolverHealthProbe.ProbeAsync`)
+   proving loopback DNS reaches OUR resolver — this declines DNS takeover
+   safely on the ZoltVPN/sing-box configuration that intercepts port 53.
+
+The resolver binds and health-verifies first; NRPT is activated only
+after all gates. If any gate fails, the feature stays off for DNS policy,
+Windows DNS is untouched, and the reason is logged. Startup recovery
+passes (disabled feature), idempotent activation, concurrent
+activation/recovery (quarantine re-check) and normal teardown are
+handled; the quarantine lock is NEVER cleared by the Service — only an
+explicit operator-controlled reactivation clears it.
+
+## 3. Recovery behavior and targets
+
+On verified resolver failure (or Service termination detected via SCM
+status — never trusted alone):
+
+1. Remove ONLY marker-matched owned NRPT rules by exact rule Name.
+2. Ordinary Windows DNS behavior is restored (the pre-PathVeer policy is
+   what remains; adapter DNS/VPN/manual routes are untouched).
+3. Write the quarantine lock (reason + time + removed rule names) so the
+   policy cannot be automatically reapplied.
+4. Log the recovery reason locally.
+
+**Targets (NOT yet verified — to be measured in 3E.3C):**
+- detect verified resolver failure within **5 s** (3 × ~1.5 s probes);
+- restore Windows DNS policy within **10 s**;
+- measure detection time, NRPT removal time and actual DNS recovery
+  time **separately** during live validation.
+
+The 15-minute periodic trigger is a secondary safeguard only — never the
+primary mechanism for restoring ordinary DNS connectivity. Boot and
+crash-event triggers cover system restart, unexpected termination and
+failed restart; uninstall disarms the task.
+
+## 4. Lifecycle coverage
+
+| Scenario | Mechanism |
+|---|---|
+| Interrupted activation | Idempotent activation; quarantine re-check after success; startup recovery pass |
+| Normal feature disable | Service teardown removes owned rules before the resolver stops; watchdog idles, quarantine untouched |
+| Unexpected Service termination | SCM status (fast) + local probe failure → recovery within target |
+| Resolver failure with Service Running | Local probe (SCM "Running" is insufficient) → 3 consecutive failures → recovery |
+| Failed Service restart | Boot/crash-event/periodic task triggers; no dependency on PathVeer startup |
+| Watchdog failure | Task Scheduler boot/crash-event/periodic re-arm; one-shot passes remain idempotent |
+| System restart | Boot trigger (+30 s) re-arms watchdog; heartbeat gate before activation |
+| Uninstall | Installer disarms the task; owned rules cleaned by teardown/recovery |
+| Concurrent activation & recovery | Marker-scoped idempotent Add/Get/Remove, bounded verification retries, quarantine re-check |
+| Stale ownership state | Startup recovery pass; 5 s CIM check logs stale markers for reconciliation |
+
+## 5. VPN compatibility policy
+
+- **WireGuard:** loopback UDP/TCP port-53 delivery VERIFIED in 3E.3B.1
+  (while SharedAccess, Hyper-V and WSL remained active). Full NRPT
+  activation and automatic domain routing remain subject to the 3E.3C
+  live acceptance.
+- **ZoltVPN / sing-box 1.12.12:** the tested configuration
+  (`auto_route`, `strict_route`, `hijack-dns` on `protocol: dns` and
+  `port: 53`, ZoltVPN "dns outside tunnel" kill-switch WFP filters)
+  intercepts or blocks loopback port 53. The activation-time health
+  probe detects this and **declines DNS takeover safely**. PathVeer does
+  NOT modify sing-box, ZoltVPN, WFP or kill-switch configuration, does
+  NOT attempt to circumvent third-party DNS protections, and does NOT
+  require disabling Hyper-V, WSL, Docker or SharedAccess.
+
+## 6. Operator procedures
 
 ```powershell
-# Current Windows builds identify NRPT rules by Name (GUID) —
-# Remove-DnsClientNrptRule has no -Namespace parameter there.
+# Arm (elevated; installer does this automatically for devsign.15+):
+.\deployment\domain-intelligence\Install-PathVeerDnsRecovery.ps1
+
+# Status / one-shot pass / disarm:
+.\deployment\domain-intelligence\Arm-PathVeerDnsRecovery.ps1 -Status
+.\deployment\domain-intelligence\Invoke-PathVeerDnsRecovery.ps1
+.\deployment\domain-intelligence\Arm-PathVeerDnsRecovery.ps1 -Disarm
+
+# Emergency manual recovery (marker-scoped):
 Get-DnsClientNrptRule |
     Where-Object DisplayName -eq 'PathVeer Domain Intelligence (managed)' |
     ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }
-```
-
-On older Windows builds where `Remove-DnsClientNrptRule -Namespace`
-exists, `-Namespace '.' -Force` works equally. The scripted variant
-handles both automatically:
-
-```powershell
 .\deployment\domain-intelligence\Invoke-PathVeerDnsRecovery.ps1 -Force
+
+# Operator-controlled reactivation after a quarantine (only on an
+# unblocked DNS environment, after verifying the watchdog is Ready):
+Remove-Item "$env:ProgramData\PathVeer\domain-intelligence-recovery.lock"
 ```
-
-or the forced scripted variant:
-
-```powershell
-.\deployment\domain-intelligence\Invoke-PathVeerDnsRecovery.ps1 -Force
-```
-
-## Layer 1 — Service-side startup recovery and sweep (implemented in 3E.3A)
-
-- **Learned-route recovery:** the coordinator persists the identities of
-  the /32 routes it installed (route identities only — no browsing
-  data) in `domain-intelligence-state.json`. On EVERY Service start
-  (enabled or disabled) a recovery pass deletes routes recorded but no
-  longer claimed, so a crash, failed restart or disable cycle cannot
-  leave stale learned routes behind.
-- **NRPT orphan recovery:** unchanged from 3E.2B (owned rules removed at
-  startup when the feature is disabled but the activation marker says
-  they exist).
-- **Bounded expiry sweep:** the hosted service now runs a periodic sweep
-  (`ExpirySweepSeconds`, default 60 s): family-store TTL expiry,
-  coordinator-owned route cleanup, and gateway-change invalidation —
-  never a full reconcile cycle.
-
-## What the recovery does NOT do (deliberately)
-
-- Does not modify network adapter DNS configuration (NRPT-only cleanup).
-- Does not remove country-prefix routes, custom routes (including the
-  working `account.tamin.ir` route), or the route inventory owned by
-  the certified reconcile machinery.
-- Does not create any permanently running background service.

@@ -89,10 +89,13 @@ public sealed class DomainIntelligenceOptions
         "PathVeer Domain Intelligence (managed)";
 
     /// <summary>
-    /// Fallback DNS server included in the NRPT rule's nameserver list
-    /// AFTER the local resolver: if the PathVeer resolver dies, Windows
-    /// fails over to this server and DNS keeps working (independent
-    /// crash recovery, no extra process). Empty = disabled.
+    /// DEPRECATED / UNUSED since Phase 3E.3B.2: the managed NRPT rule now
+    /// carries ONLY 127.0.0.1. A secondary ordinary nameserver let the
+    /// Windows DNS Client bypass the classification pipeline after primary
+    /// outages (live-verified, 3E.3B.1). Retained so existing operator
+    /// configuration still binds/validates without a startup failure;
+    /// it has NO effect on NRPT generation or crash recovery (the
+    /// independent watchdog provides that now).
     /// </summary>
     public string NrptFallbackDnsServer { get; set; } = "";
 

@@ -171,10 +171,117 @@ public sealed class DomainIntelligenceCompositionTests : IDisposable
     }
 
     [Fact]
+    public async Task Activation_Proceeds_WhenWatchdogReadyAndLoopbackHealthy()
+    {
+        // Phase 3E.3B.2 activation gates: fresh watchdog heartbeat, no
+        // quarantine, and a genuine local health-probe answer (proving
+        // loopback DNS reaches OUR resolver). With all gates satisfied the
+        // single-nameserver catch-all is created.
+        string statePath = Path.Combine(
+            _dataDirectory, "domain-intelligence-state.json");
+        DomainIntelligenceStateStore stateStore = new(statePath);
+
+        // Fresh independent watchdog heartbeat.
+        File.WriteAllText(
+            stateStore.WatchdogHeartbeatPath,
+            DateTimeOffset.UtcNow.ToString("o"));
+        Assert.True(stateStore.IsWatchdogReady(TimeSpan.FromSeconds(10)));
+
+        DomainIntelligenceOptions options = new()
+        {
+            Enabled = true,
+            NrptEnabled = true,
+            ListenPort = ReserveFreeLoopbackPort()
+        };
+
+        RecordingNrptRunner runner = new();
+        DomainIntelligenceHostedService hostedService = BuildHostedService(
+            options, stateStore, runner);
+
+        CancellationTokenSource cts = new(TimeSpan.FromSeconds(30));
+        await hostedService.StartAsync(cts.Token);
+
+        Assert.Contains(runner.ExecutedCommands,
+            c => c.Contains("Add-DnsClientNrptRule"));
+        Assert.True(stateStore.Load().NrptActive);
+
+        await hostedService.StopAsync(cts.Token);
+    }
+
+    [Fact]
+    public async Task Activation_Refused_WhenWatchdogHeartbeatMissing()
+    {
+        // Watchdog readiness is mandatory: no fresh heartbeat means the
+        // feature must refuse DNS policy activation (Windows DNS unchanged).
+        string statePath = Path.Combine(
+            _dataDirectory, "domain-intelligence-state.json");
+        DomainIntelligenceStateStore stateStore = new(statePath);
+
+        DomainIntelligenceOptions options = new()
+        {
+            Enabled = true,
+            NrptEnabled = true,
+            ListenPort = ReserveFreeLoopbackPort()
+        };
+
+        RecordingNrptRunner runner = new();
+        DomainIntelligenceHostedService hostedService = BuildHostedService(
+            options, stateStore, runner);
+
+        CancellationTokenSource cts = new(TimeSpan.FromSeconds(30));
+        await hostedService.StartAsync(cts.Token);
+
+        Assert.DoesNotContain(runner.ExecutedCommands,
+            c => c.Contains("Add-DnsClientNrptRule"));
+        Assert.False(stateStore.Load().NrptActive);
+
+        await hostedService.StopAsync(cts.Token);
+    }
+
+    [Fact]
+    public async Task Activation_Refused_WhenPolicyQuarantined()
+    {
+        // After verified resolver failure the independent watchdog writes
+        // a quarantine lock. No uncontrolled reactivation: the Service
+        // must refuse NRPT activation even with a fresh heartbeat.
+        string statePath = Path.Combine(
+            _dataDirectory, "domain-intelligence-state.json");
+        DomainIntelligenceStateStore stateStore = new(statePath);
+        File.WriteAllText(
+            stateStore.WatchdogHeartbeatPath,
+            DateTimeOffset.UtcNow.ToString("o"));
+
+        File.WriteAllText(
+            stateStore.RecoveryLockPath,
+            "{\"Reason\":\"resolver-unresponsive-with-service-running\"," +
+            "\"RecoveredAtUtc\":\"2026-12-14T00:00:00Z\"," +
+            "\"RemovedRuleNames\":[]}");
+
+        DomainIntelligenceOptions options = new()
+        {
+            Enabled = true,
+            NrptEnabled = true,
+            ListenPort = ReserveFreeLoopbackPort()
+        };
+
+        RecordingNrptRunner runner = new();
+        DomainIntelligenceHostedService hostedService = BuildHostedService(
+            options, stateStore, runner);
+
+        CancellationTokenSource cts = new(TimeSpan.FromSeconds(30));
+        await hostedService.StartAsync(cts.Token);
+
+        Assert.DoesNotContain(runner.ExecutedCommands,
+            c => c.Contains("Add-DnsClientNrptRule"));
+        Assert.False(stateStore.Load().NrptActive);
+
+        await hostedService.StopAsync(cts.Token);
+    }
+
+    [Fact]
     public void SafetyContext_IsLiveRuntimeContext()
     {
-        // Activation-safety correction (Phase 3E.3A): production must
-        // NOT register the static EMPTY safety context — with empty
+        // Activation-safety correction (Phase 3E.3A): production must        // NOT register the static EMPTY safety context — with empty
         // country prefixes no domestic family can ever be trusted (the
         // Tamin case could never be learned) and no LAN/VPN subnet was
         // protected.
@@ -282,6 +389,12 @@ public sealed class DomainIntelligenceCompositionTests : IDisposable
             NrptActive = false,
             OwnedRouteIdentities = ["10.19.171.220/32|172.19.0.2|80"]
         });
+
+        // Phase 3E.3B.2 gate: a fresh independent watchdog heartbeat is
+        // required before any NRPT activation.
+        File.WriteAllText(
+            stateStore.WatchdogHeartbeatPath,
+            DateTimeOffset.UtcNow.ToString("o"));
 
         RecordingNrptRunner runner = new();
         DomainIntelligenceOptions options = new()

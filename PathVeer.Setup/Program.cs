@@ -26,6 +26,18 @@ public static class Program
     private const string ScriptResourceName =
         "PathVeer.Setup.Resources.Install-PathVeer.ps1";
 
+    // Phase 3E.3B.2: recovery infrastructure resources extracted next to
+    // the deployment script and passed to Install-PathVeer.ps1.
+    private static readonly (string Resource, string File)[] RecoveryResources =
+    [
+        ("PathVeer.Setup.Resources.Invoke-PathVeerDnsRecovery.ps1",
+            "Invoke-PathVeerDnsRecovery.ps1"),
+        ("PathVeer.Setup.Resources.Arm-PathVeerDnsRecovery.ps1",
+            "Arm-PathVeerDnsRecovery.ps1"),
+        ("PathVeer.Setup.Resources.Install-PathVeerDnsRecovery.ps1",
+            "Install-PathVeerDnsRecovery.ps1")
+    ];
+
     private static readonly string[] PassthroughVerbs =
     [
         "--install", "--uninstall", "--status",
@@ -145,7 +157,10 @@ public static class Program
             return SetupExitCodes.RuntimePrerequisiteMissing;
         }
 
-        var controller = new InstallController(scriptPath, packageDirectory);
+        var controller = new InstallController(
+            scriptPath,
+            packageDirectory,
+            Path.GetDirectoryName(scriptPath)!);
 
         if (quiet)
         {
@@ -312,6 +327,22 @@ public static class Program
         using (var fileStream = File.Create(path))
         {
             stream.CopyTo(fileStream);
+        }
+
+        // Extract the recovery infrastructure into the SAME protected
+        // temp directory so the installer can deploy it (copy + ACL +
+        // watchdog task registration) at install time.
+        foreach (var (resource, file) in RecoveryResources)
+        {
+            using Stream? recoveryStream =
+                assembly.GetManifestResourceStream(resource);
+            if (recoveryStream is null)
+            {
+                continue;
+            }
+
+            using var output = File.Create(Path.Combine(tempDir, file));
+            recoveryStream.CopyTo(output);
         }
 
         return path;

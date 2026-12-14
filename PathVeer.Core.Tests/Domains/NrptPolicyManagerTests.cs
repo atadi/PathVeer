@@ -207,11 +207,13 @@ public sealed class NrptPolicyManagerTests
     }
 
     [Fact]
-    public async Task ActivateAsync_IncludesFallbackDnsServerInRule()
+    public async Task ActivateAsync_UsesOnlyLoopbackNameserver()
     {
-        // Crash-recovery contract: the rule's nameserver list is
-        // [loopback resolver, operator's previous DNS] so Windows fails
-        // over when the local resolver dies.
+        // DETERMINISTIC SELECTION (Phase 3E.3B.2): the managed rule
+        // carries ONLY 127.0.0.1 — even when a fallback is configured
+        // (the option is deprecated/ignored). A secondary nameserver can
+        // silently bypass the classification pipeline after primary
+        // outages (live-verified, 3E.3B.1).
         FakeNrptCommandRunner runner = new();
         NrptPolicyManager manager = new(Options(), runner);
 
@@ -221,13 +223,15 @@ public sealed class NrptPolicyManagerTests
             runner.ExecutedCommands,
             c => c.Contains("Add-DnsClientNrptRule"));
 
-        // The nameservers MUST be a real PowerShell array: a single
-        // quoted string ('127.0.0.1,192.168.100.1') would bind as ONE
+        // The nameservers MUST be a real PowerShell array with exactly
+        // one element: a single quoted string ('a,b') would bind as ONE
         // invalid nameserver element on the live cmdlet.
         Assert.Contains(
-            "-NameServers @('127.0.0.1','192.168.100.1')",
+            "-NameServers @('127.0.0.1')",
             addCommand,
             StringComparison.Ordinal);
+        Assert.DoesNotContain("192.168.100.1", addCommand);
+        Assert.DoesNotContain(",", addCommand.Split("-NameServers")[1].Split("-DisplayName")[0]);
     }
 
     [Fact]
@@ -236,7 +240,8 @@ public sealed class NrptPolicyManagerTests
         // Regression guard for the live-cmdlet binding defect: with the
         // old command ('127.0.0.1,192.168.100.1') the fake binds ONE
         // invalid server; with the array form each entry binds as its
-        // own element and the round-trip rule carries both servers.
+        // own element and the round-trip rule carries only the loopback
+        // resolver (deterministic selection).
         FakeNrptCommandRunner runner = new();
         NrptPolicyManager manager = new(Options(), runner);
 
@@ -245,9 +250,8 @@ public sealed class NrptPolicyManagerTests
         IReadOnlyList<NrptRuleInfo> rules = await manager.GetRulesAsync();
 
         NrptRuleInfo rule = Assert.Single(rules);
-        Assert.Equal(2, rule.NameServers.Count);
-        Assert.Contains("127.0.0.1", rule.NameServers);
-        Assert.Contains("192.168.100.1", rule.NameServers);
+        Assert.Single(rule.NameServers);
+        Assert.Equal("127.0.0.1", rule.NameServers[0]);
     }
 
     [Fact]

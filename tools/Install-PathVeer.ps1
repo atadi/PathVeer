@@ -77,6 +77,13 @@ param(
     [Parameter(Mandatory = $false)]
     [string]$StateFile,
 
+    # Phase 3E.3B.2: independent DNS watchdog recovery infrastructure.
+    # Directory holds the extracted, protected recovery scripts; passed
+    # by the Setup bootstrapper. Missing directory keeps older callers
+    # fully compatible (warning only, no install failure).
+    [Parameter(Mandatory = $false)]
+    [string]$RecoveryScriptDirectory,
+
     # Phase 37.2: create per-machine Start Menu entries + Apps&Features
     # uninstall registration. Off by default to preserve prior dev behavior.
     [Parameter(Mandatory = $false)]
@@ -904,6 +911,28 @@ function Invoke-Install {
         }
     }
 
+    # 8b. Phase 3E.3B.2: deploy the protected independent DNS watchdog
+    # (scripts copied with restricted ACL; Task Scheduler task armed).
+    # MUST be ready before any managed NRPT activation. Non-fatal for
+    # callers that do not supply the extracted recovery scripts.
+    $recoveryInstaller = if ($RecoveryScriptDirectory) {
+        Join-Path $RecoveryScriptDirectory 'Install-PathVeerDnsRecovery.ps1'
+    } else { $null }
+
+    if ($recoveryInstaller -and (Test-Path $recoveryInstaller)) {
+        Write-ProgressRecord -Stage 'ArmingWatchdog' -Message 'Arming independent DNS watchdog...'
+        try {
+            & $recoveryInstaller -SourceDirectory $RecoveryScriptDirectory
+            Write-Detail 'Independent DNS watchdog armed (SYSTEM, boot + crash events + periodic re-arm).'
+        }
+        catch {
+            Write-Warning "Independent DNS watchdog could not be armed: $($_.Exception.Message). NRPT activation will be refused until the watchdog is ready."
+        }
+    }
+    else {
+        Write-Warning 'Recovery scripts not supplied; independent DNS watchdog not armed. NRPT activation will be refused by the Service until it is ready.'
+    }
+
     # 9. Phase 37.2 shell integration (opt-in for backward-compatible dev behavior).
     if ($RegisterShell) {
         Write-ProgressRecord -Stage 'CreatingShortcuts' -Message 'Creating Start Menu entries...'
@@ -971,6 +1000,29 @@ function Invoke-Uninstall {
         Start-Sleep -Seconds 2
         & sc.exe delete $ServiceName | Out-Null
         Write-Detail 'PathVeer service removed.'
+    }
+
+    # Phase 3E.3B.2: disarm the independent DNS watchdog task before
+    # removing the binaries. Its scripts live in the retained state root,
+    # so a later reinstall can re-arm them.
+    if ($RecoveryScriptDirectory) {
+        $recoveryInstaller = Join-Path $RecoveryScriptDirectory 'Install-PathVeerDnsRecovery.ps1'
+        if (Test-Path $recoveryInstaller) {
+            try {
+                & $recoveryInstaller -Uninstall
+                Write-Detail 'Independent DNS watchdog task disarmed.'
+            }
+            catch {
+                Write-Warning "Independent DNS watchdog task could not be disarmed: $($_.Exception.Message)"
+            }
+        }
+    }
+    else {
+        $watchdogTask = Get-ScheduledTask -TaskName 'PathVeerDnsRecovery' -ErrorAction SilentlyContinue
+        if ($watchdogTask) {
+            Unregister-ScheduledTask -TaskName 'PathVeerDnsRecovery' -Confirm:$false
+            Write-Detail 'Independent DNS watchdog task disarmed.'
+        }
     }
 
     Remove-CliFromPath

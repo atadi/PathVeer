@@ -1,24 +1,28 @@
-# PathVeer — Arm/Disarm the Independent DNS Recovery Task
+# PathVeer — Arm/Disarm the Independent DNS Watchdog Task
 #
 # Registers (or removes) a bounded Windows Task Scheduler task that runs
-# Invoke-PathVeerDnsRecovery.ps1 independently of the PathVeer Service:
+# Invoke-PathVeerDnsRecovery.ps1 -Watch independently of the PathVeer
+# Service:
 #
-#   - at system start (90 s delay: lets services settle);
+#   - at system start (30 s delay: lets services settle);
 #   - whenever any service crashes or terminates unexpectedly
-#     (System log, Service Control Manager, events 7031/7034 — the
-#     script itself is a bounded no-op when PathVeer rules do not exist
-#     or the service is healthy);
-#   - every 15 minutes (catch-all for missed triggers).
+#     (System log, Service Control Manager, events 7031/7034);
+#   - every 15 minutes (re-arm safeguard if the watchdog dies).
 #
-# The task is a short-lived SYSTEM process — NOT a resident background
-# service. It must be ARMED BEFORE the first DNS (NRPT) activation of
-# the Domain Intelligence feature.
+# The task supervises a lightweight watchdog LOOP (~1.5 s local UDP
+# health probes, 5 s heartbeat) — it is NOT a resident PathVeer
+# background service and does not depend on the Service process. Task
+# Scheduler supports no native 1-second recurring trigger, hence the
+# loop. MultipleInstances=IgnoreNew prevents duplicate watchdogs.
+#
+# Must be ARMED BEFORE the first DNS (NRPT) activation: the Service
+# refuses activation without a fresh watchdog heartbeat.
 #
 # Usage (elevated):
-#   .\Arm-PathVeerDnsRecovery.ps1                 # arm the task
-#   .\Arm-PathVeerDnsRecovery.ps1 -Disarm         # remove the task
-#   .\Arm-PathVeerDnsRecovery.ps1 -Status         # show registration
-#   .\Arm-PathVeerDnsRecovery.ps1 -RunNow         # one manual run (test)
+#   .\Arm-PathVeerDnsRecovery.ps1                  # arm the watchdog task
+#   .\Arm-PathVeerDnsRecovery.ps1 -Disarm          # remove the task
+#   .\Arm-PathVeerDnsRecovery.ps1 -Status          # show registration
+#   .\Arm-PathVeerDnsRecovery.ps1 -RunNow          # start the watchdog task
 
 [CmdletBinding()]
 param(
@@ -80,12 +84,15 @@ if (-not (Test-Path $ScriptPath)) {
 }
 
 # --- task definition ---------------------------------------------------
+# The watchdog loop is the PRIMARY mechanism (~1.5 s probes). Its
+# -Watch process runs continuously under Task Scheduler supervision;
+# boot/crash-event/periodic triggers restart it if it dies.
 $action = New-ScheduledTaskAction `
     -Execute 'powershell.exe' `
-    -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ScriptPath`""
+    -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ScriptPath`" -Watch"
 
 $bootTrigger = New-ScheduledTaskTrigger -AtStartup
-$bootTrigger.Delay = 'PT90S'
+$bootTrigger.Delay = 'PT30S'
 
 # Service Control Manager crash/termination events (any service; the
 # recovery script is a bounded no-op when PathVeer is not involved).
@@ -114,7 +121,7 @@ $principalAccount = New-ScheduledTaskPrincipal -UserId 'SYSTEM' `
     -LogonType ServiceAccount -RunLevel Highest
 
 $settings = New-ScheduledTaskSettingsSet `
-    -ExecutionTimeLimit ([TimeSpan]::FromMinutes(5)) `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -MultipleInstances IgnoreNew `
     -StartWhenAvailable `
     -DontStopIfGoingOnBatteries `
@@ -126,8 +133,8 @@ Register-ScheduledTask `
     -Trigger @($bootTrigger, $crashTrigger, $periodicTrigger) `
     -Principal $principalAccount `
     -Settings $settings `
-    -Description ('PathVeer independent DNS recovery: removes ONLY PathVeer-owned NRPT rules when the PathVeer Service is not operating. Never touches adapter DNS or unrelated rules.') `
+    -Description ('PathVeer independent DNS watchdog: ~1.5s local resolver health probes; removes ONLY PathVeer-owned NRPT rules on verified failure. Never touches adapter DNS or unrelated rules.') `
     -Force | Out-Null
 
-"Task '$TaskName' registered (SYSTEM; boot + service-crash events + 15 min)."
+"Task '$TaskName' registered (SYSTEM watchdog; boot + service-crash events + 15 min re-arm)."
 "Armed BEFORE the next Domain Intelligence DNS activation — this is required."

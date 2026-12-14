@@ -4,38 +4,35 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using PathVeer.Core.Domains;
 using PathVeer.Core.Domains.DnsServer;
+using PathVeer.Core.Domains.DnsWire;
 using PathVeer.Core.Domains.Nrpt;
 using PathVeer.Service.Domains;
 
 namespace PathVeer.Service.Domains;
 
 /// <summary>
-/// Full lifecycle for the domain-intelligence feature (Phase 3E.2B).
+/// Full lifecycle for the domain-intelligence feature (Phase 3E.3B.2).
 ///
 /// Start sequence (activation ordering):
 ///   1. bind the loopback DNS forwarder (UDP+TCP; port conflict → the
 ///      feature stays off for this run and Windows DNS is untouched);
 ///   2. health-verify both listeners are bound;
-///   3. activate NRPT (only when NrptEnabled) — the catch-all rule is
-///      added AFTER the resolver is confirmed healthy.
+///   3. gate NRPT on: watchdog readiness (fresh independent heartbeat),
+///      no watchdog quarantine lock, and a genuine local health-probe
+///      answer proving loopback:53 reaches OUR resolver (rejects
+///      third-party DNS interception);
+///   4. activate NRPT (single nameserver 127.0.0.1) only after all gates.
 ///
 /// Stop sequence (deactivation ordering):
-///   1. remove owned NRPT rules (DNS returns to the previous resolver
-///      BEFORE the listener stops);
-///   2. stop the forwarder;
-///   3. clear the activation-state marker.
+///   1. remove owned NRPT rules BEFORE the listener stops;
+///   2. remove owned learned routes;
+///   3. clear the activation-state marker (quarantine is NOT cleared).
 ///
-/// Recovery: the activation-state store records owned NRPT policy AND
-/// the route identities the coordinator installed. On every service
-/// start (enabled or disabled) a recovery pass removes orphaned owned
-/// rules when the feature is disabled and deletes learned routes left
-/// by a previous run — so an unexpected termination, failed restart or
-/// host crash cannot leave Windows name resolution broken: the NRPT
-/// rule additionally carries the operator's previous DNS server as a
-/// FALLBACK nameserver, so Windows fails over to the real resolver even
-/// while PathVeer is down. An INDEPENDENT Task Scheduler recovery task
-/// (prepared, armed before activation) removes stale owned rules when
-/// the Service is not operating (see
+/// Crash safety is provided by the independent Task Scheduler watchdog,
+/// not by an NRPT fallback nameserver (which could silently bypass the
+/// classification pipeline). The watchdog probes the resolver locally,
+/// removes ONLY marker-matched owned rules on verified failure and
+/// quarantines the policy against uncontrolled reactivation (see
 /// docs/networking/domain-intelligence-recovery.md).
 ///
 /// While running, a bounded sweep (ExpirySweepSeconds) expires family
@@ -168,27 +165,57 @@ public sealed class DomainIntelligenceHostedService : IHostedService
                 () => SweepLoopAsync(_sweepCts.Token));
         }
 
-        // Activation ordering: NRPT only AFTER the resolver is healthy.
+        // Activation ordering: NRPT only AFTER the resolver is healthy,
+        // the independent watchdog is proven ready, and loopback DNS
+        // transport is proven to reach OUR resolver.
         if (_options.NrptEnabled && _nrptManager is not null)
         {
-            // Crash-recovery fallback: when no fallback DNS server is
-            // configured, capture the CURRENT adapter DNS (the operator's
-            // previous resolver) so the NRPT rule can fail over to it if
-            // PathVeer terminates unexpectedly. NRPT never changes
-            // adapter DNS, so this snapshot stays valid.
-            if (string.IsNullOrWhiteSpace(_options.NrptFallbackDnsServer))
+            // Gate 1: quarantine lock written by the independent watchdog
+            // after a verified resolver failure. No uncontrolled
+            // reactivation until the operator clears it explicitly.
+            DomainIntelligenceRecoveryLock? quarantine =
+                _stateStore.LoadRecoveryLock();
+
+            if (quarantine is not null)
             {
-                string? previousDns = DetectAdapterDnsServer();
+                _logger.LogError(
+                    "Domain Intelligence DNS policy is QUARANTINED by the " +
+                    "independent watchdog (reason: {Reason}, at {Time}). " +
+                    "Refusing NRPT activation; Windows DNS was not modified. " +
+                    "Clear the quarantine lock explicitly to reactivate.",
+                    quarantine.Reason,
+                    quarantine.RecoveredAtUtc);
+                return;
+            }
 
-                if (previousDns is not null)
-                {
-                    _options.NrptFallbackDnsServer = previousDns;
+            // Gate 2: the watchdog must be actually RUNNING (fresh
+            // heartbeat), not merely registered in Task Scheduler.
+            if (!_stateStore.IsWatchdogReady(TimeSpan.FromSeconds(10)))
+            {
+                _logger.LogError(
+                    "Independent DNS watchdog is NOT ready (no fresh " +
+                    "heartbeat). Refusing NRPT activation; Windows DNS " +
+                    "was not modified.");
+                return;
+            }
 
-                    _logger.LogInformation(
-                        "NRPT fallback DNS captured from current adapter " +
-                        "configuration: {FallbackDns}.",
-                        previousDns);
-                }
+            // Gate 3: prove loopback DNS requests reach OUR resolver and
+            // are not intercepted by third-party protections (the
+            // ZoltVPN/sing-box hijack-dns configuration observed in
+            // 3E.3B.1). The probe is answered locally by the forwarder,
+            // without upstream DNS or classification.
+            bool compatible = await DnsResolverHealthProbe.ProbeAsync(
+                _forwarder.BoundEndPoint,
+                TimeSpan.FromSeconds(2),
+                cancellationToken);
+
+            if (!compatible)
+            {
+                _logger.LogError(
+                    "Loopback DNS transport is incompatible (third-party " +
+                    "interception or unresponsive local resolver). " +
+                    "Refusing NRPT activation; Windows DNS was not modified.");
+                return;
             }
 
             try
@@ -200,6 +227,19 @@ public sealed class DomainIntelligenceHostedService : IHostedService
                 if (activation.Success)
                 {
                     _nrptActivated = true;
+
+                    // Concurrent activation/recovery: if the watchdog
+                    // quarantined while we were activating, remove the
+                    // owned rule and do not record an active marker.
+                    if (_stateStore.LoadRecoveryLock() is not null)
+                    {
+                        _logger.LogWarning(
+                            "Recovery quarantined DNS policy during " +
+                            "activation; removing the owned rule.");
+                        await _nrptManager.DeactivateAsync(cancellationToken);
+                        _nrptActivated = false;
+                        return;
+                    }
 
                     // Preserve the coordinator's persisted owned-route
                     // identities: constructing a fresh record without them
@@ -348,19 +388,6 @@ public sealed class DomainIntelligenceHostedService : IHostedService
         {
             // Timer disposed during teardown.
         }
-    }
-
-    private static string? DetectAdapterDnsServer()
-    {
-        return System.Net.NetworkInformation.NetworkInterface
-            .GetAllNetworkInterfaces()
-            .Where(i => i.OperationalStatus ==
-                System.Net.NetworkInformation.OperationalStatus.Up)
-            .SelectMany(i => i.GetIPProperties().DnsAddresses)
-            .Where(a => a.AddressFamily == AddressFamily.InterNetwork)
-            .Where(a => !IPAddress.IsLoopback(a))
-            .Select(a => a.ToString())
-            .FirstOrDefault();
     }
 
     private async Task RecoverOrphanedPolicyAsync(

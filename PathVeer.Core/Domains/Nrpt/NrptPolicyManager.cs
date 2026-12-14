@@ -51,9 +51,13 @@ public interface INrptCommandRunner
 /// An existing NON-owned "." rule is an incompatible catch-all that must
 /// NOT be overwritten (activation fails with a clear reason).
 ///
-/// NRPT nameservers: Windows sends port-53 DNS queries to the rule's
-/// nameservers — arbitrary ports are NOT supported by NRPT, hence the
-/// production resolver listens on loopback:53.
+/// NRPT nameservers (Phase 3E.3B.2): the managed rule carries ONLY
+/// 127.0.0.1. A secondary ordinary nameserver let the Windows DNS Client
+/// bypass the classification pipeline entirely after primary outages
+/// (live-verified in 3E.3B.1). Crash safety is provided instead by the
+/// independent watchdog (health probe + marker-scoped rule removal),
+/// never by a silently-bypassing fallback. NRPT always queries rule
+/// nameservers on port 53, hence the loopback:53 production listener.
 /// </summary>
 public sealed class NrptPolicyManager(
     DomainIntelligenceOptions options,
@@ -278,19 +282,16 @@ public sealed class NrptPolicyManager(
 
         string marker = _options.NrptOwnedRuleMarker.Replace('\'', ' ');
 
-        // Nameservers: the local loopback resolver FIRST, then the
-        // operator's previous DNS server as FALLBACK (crash recovery:
-        // if the PathVeer resolver dies, Windows fails over to the
-        // fallback nameserver and DNS keeps working — no extra process).
+        // DETERMINISTIC SELECTION: the loopback resolver is the ONLY
+        // nameserver. A secondary ordinary nameserver can become the
+        // Windows DNS Client's preferred server after primary outages,
+        // silently bypassing classification (Phase 3E.3B.1 live finding).
+        // Crash safety comes from the independent watchdog instead.
         //
-        // PowerShell array binding: the -NameServers parameter is a
-        // string[]. A single quoted string ('a,b') binds as ONE element
-        // ("a,b" — an invalid server); the list must be passed as a
-        // real PowerShell array @('a','b') so each nameserver binds as
-        // its own element.
-        string servers = string.IsNullOrWhiteSpace(_options.NrptFallbackDnsServer)
-            ? $"@('{localResolverAddress}')"
-            : $"@('{localResolverAddress}','{_options.NrptFallbackDnsServer}')";
+        // PowerShell array binding: -NameServers is string[], so a real
+        // array @('127.0.0.1') is required (a quoted 'a,b' would bind as
+        // ONE invalid element).
+        string servers = $"@('{localResolverAddress}')";
 
         await _commandRunner.RunAsync(
             "Add-DnsClientNrptRule -Namespace '.' " +

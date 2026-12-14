@@ -86,27 +86,81 @@ public sealed class RouteDecisionCoordinator(
     {
         string key = request.Address.ToString();
 
-        Lazy<Task<RouteDecisionResult>> lazy = _inFlight.GetOrAdd(
-            key,
-            new Lazy<Task<RouteDecisionResult>>(
-                () => ExecuteInstallAsync(request)));
-
-        RouteDecisionResult result = await lazy.Value.WaitAsync(
-            CancellationToken.None);
-
-        if (!result.Confirmed
-            && _inFlight.TryRemove(key, out Lazy<Task<RouteDecisionResult>>? removed)
-            && !ReferenceEquals(removed, lazy))
+        // A cached confirmation must NEVER certify a route that has
+        // disappeared or become invalid (Windows active-store routes can
+        // vanish on interface bounce — Phase 3E.3B live finding). Bounded
+        // single retry: re-install + confirm when the cached route is gone.
+        for (int attempt = 0; attempt < 2; attempt++)
         {
-            // A newer decision raced in while this one failed; keep it.
-            _inFlight[key] = removed;
+            bool cached = _inFlight.TryGetValue(key, out Lazy<Task<RouteDecisionResult>>? existing);
+
+            Lazy<Task<RouteDecisionResult>> lazy = existing
+                ?? _inFlight.GetOrAdd(
+                    key,
+                    new Lazy<Task<RouteDecisionResult>>(
+                        () => ExecuteInstallAsync(request)));
+
+            RouteDecisionResult result = await lazy.Value.WaitAsync(
+                CancellationToken.None);
+
+            if (cached
+                && result.Confirmed
+                && !await RouteStillExistsAsync(request.Address))
+            {
+                _inFlight.TryRemove(key, out _);
+                continue; // fresh install + effective-route confirmation
+            }
+
+            if (!result.Confirmed
+                && _inFlight.TryRemove(key, out Lazy<Task<RouteDecisionResult>>? removed)
+                && !ReferenceEquals(removed, lazy))
+            {
+                // A newer decision raced in while this one failed; keep it.
+                _inFlight[key] = removed;
+            }
+
+            // Confirmed entries stay cached: repeated DNS responses for the
+            // same destination short-circuit without re-installing; the
+            // bounded sweep clears them when the address expires or the
+            // applied gateway changes.
+            return result;
         }
 
-        // Confirmed entries stay cached: repeated DNS responses for the
-        // same destination short-circuit without re-installing; the
-        // bounded sweep clears them when the address expires or the
-        // applied gateway changes.
-        return result;
+        // Unreachable (the loop always returns on the second attempt).
+        return new RouteDecisionResult(
+            Confirmed: false,
+            Reason: "route confirmation retry exhausted",
+            CoordinatorLatency: TimeSpan.Zero);
+    }
+
+    /// <summary>
+    /// Targeted effective-route check (NOT a reconcile) for a cached
+    /// confirmation: the /32 must still exist via the APPLIED gateway and
+    /// interface. Failures are conservative (route treated as gone).
+    /// </summary>
+    private async Task<bool> RouteStillExistsAsync(IPAddress address)
+    {
+        try
+        {
+            (IPAddress gateway, uint interfaceIndex) = await ResolveGatewayAsync();
+            string prefix = $"{address}/32";
+
+            IReadOnlyList<SystemRoute> effective =
+                await _routeManager.GetIpv4RoutesAsync();
+
+            return effective.Any(r =>
+                r.DestinationPrefix == prefix
+                && r.InterfaceIndex == interfaceIndex
+                && r.NextHop.Equals(gateway));
+        }
+        catch (Exception exception)
+        {
+            _logger?.LogDebug(
+                exception,
+                "Cached route confirmation could not be re-verified; " +
+                "re-installing the learned route.");
+            return false;
+        }
     }
 
     private async Task<RouteDecisionResult> ExecuteInstallAsync(

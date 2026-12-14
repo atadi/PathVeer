@@ -78,15 +78,21 @@ public sealed class InstallController
 {
     private readonly string _scriptPath;
     private readonly string _packageDirectory;
+    private readonly string _recoveryScriptDirectory;
 
     public event Action<ProgressRecord>? Progress;
     public event Action<string>? LogLine;
     public event Action<ResultRecord>? Completed;
 
-    public InstallController(string scriptPath, string packageDirectory)
+    public InstallController(
+        string scriptPath,
+        string packageDirectory,
+        string? recoveryScriptDirectory = null)
     {
         _scriptPath = scriptPath;
         _packageDirectory = packageDirectory;
+        _recoveryScriptDirectory =
+            recoveryScriptDirectory ?? Path.GetDirectoryName(scriptPath)!;
     }
 
     public int RunInstall(InstallOptions options, CancellationToken ct = default)
@@ -180,6 +186,7 @@ public sealed class InstallController
         {
             "-Action", action,
             "-PackageDirectory", _packageDirectory,
+            "-RecoveryScriptDirectory", _recoveryScriptDirectory,
         };
 
         if (action == "install" && installTray) args.Add("-InstallTray");

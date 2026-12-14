@@ -41,6 +41,27 @@ public sealed class DomainIntelligenceStateStore(string path)
 {
     private readonly string _path = path;
 
+    private string StateDirectory =>
+        System.IO.Path.GetDirectoryName(_path)!;
+
+    /// <summary>
+    /// Quarantine written by the INDEPENDENT watchdog on verified resolver
+    /// failure. While present, the Service must not reactivate managed NRPT
+    /// policy — prevents repeated automatic activation of a failed policy.
+    /// Cleared only by an explicit operator-controlled reactivation.
+    /// </summary>
+    public string RecoveryLockPath =>
+        System.IO.Path.Combine(StateDirectory,
+            "domain-intelligence-recovery.lock");
+
+    /// <summary>
+    /// Freshness file touched by the independent watchdog (~every 5 s).
+    /// The Service requires a recent heartbeat before activating NRPT.
+    /// </summary>
+    public string WatchdogHeartbeatPath =>
+        System.IO.Path.Combine(StateDirectory,
+            "domain-intelligence-watchdog.heartbeat");
+
     public DomainIntelligenceState Load()
     {
         if (!System.IO.File.Exists(_path))
@@ -84,21 +105,84 @@ public sealed class DomainIntelligenceStateStore(string path)
             System.IO.File.Delete(_path);
         }
     }
+
+    /// <summary>Loads the watchdog quarantine lock, if present.</summary>
+    public DomainIntelligenceRecoveryLock? LoadRecoveryLock()
+    {
+        if (!System.IO.File.Exists(RecoveryLockPath))
+        {
+            return null;
+        }
+
+        try
+        {
+            return System.Text.Json.JsonSerializer
+                .Deserialize<DomainIntelligenceRecoveryLock>(
+                    System.IO.File.ReadAllText(RecoveryLockPath))
+                ?? new DomainIntelligenceRecoveryLock("unknown", default, []);
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return new DomainIntelligenceRecoveryLock("unreadable", default, []);
+        }
+    }
+
+    /// <summary>
+    /// True when the independent watchdog has touched its heartbeat within
+    /// <paramref name="maxAge"/> — proof the watchdog process is actually
+    /// running (not merely that a Task Scheduler task is registered).
+    /// </summary>
+    public bool IsWatchdogReady(TimeSpan maxAge)
+    {
+        try
+        {
+            if (!System.IO.File.Exists(WatchdogHeartbeatPath))
+            {
+                return false;
+            }
+
+            DateTimeOffset touched = System.IO.File
+                .GetLastWriteTimeUtc(WatchdogHeartbeatPath);
+
+            return DateTimeOffset.UtcNow - touched <= maxAge
+                && touched <= DateTimeOffset.UtcNow.AddSeconds(5);
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
 }
 
 /// <summary>
-/// Recovery semantics (Phase 3E.2B §7):
+/// Minimal watchdog quarantine record: reason + time + exact rule names
+/// removed. No browsing data, no credentials.
+/// </summary>
+public sealed record DomainIntelligenceRecoveryLock(
+    string Reason,
+    DateTimeOffset RecoveredAtUtc,
+    IReadOnlyList<string> RemovedRuleNames);
+
+/// <summary>
+/// Recovery semantics (Phase 3E.3B.2 — deterministic selection + watchdog):
 ///
-/// - Normal shutdown: owned NRPT rules removed BEFORE the resolver stops;
-///   state cleared.
-/// - Unexpected termination while NRPT is active: the NRPT rule carries
-///   the operator's previous DNS server as a FALLBACK nameserver
-///   (rule nameservers = [127.0.0.1, previousDns]), so Windows fails over
-///   to the real resolver when the local one is dead — DNS keeps working
-///   without any extra process.
-/// - Next Service start (enabled or disabled): recovery pass removes
-///   orphaned owned rules when the feature is disabled, re-activates
-///   idempotently when enabled.
-/// - Application uninstall: the installer removes owned NRPT rules via
-///   the same marker (documented; installer hook deferred to 3E.2C).
+/// - Managed NRPT rule carries ONLY 127.0.0.1 (no bypassing fallback).
+/// - An independent Task Scheduler watchdog monitors every ~1.5 s while
+///   the owned rule is active: it probes the loopback resolver with a
+///   PathVeer-specific TXT query, verifies the transaction ID, response
+///   shape and exact health marker, and requires consecutive failures
+///   before acting. Service termination is detected independently via
+///   SCM status, but SCM "Running" alone is never trusted.
+/// - On verified failure the watchdog removes ONLY marker-matched owned
+///   rules (by exact rule Name), writes a quarantine lock (reason + time)
+///   and logs the reason. The Service refuses NRPT activation while the
+///   quarantine lock exists — no uncontrolled reactivation.
+/// - Normal shutdown: owned rules removed BEFORE the resolver stops;
+///   state cleared; quarantine is NOT cleared by the Service.
+/// - Boot / SCM crash-event / periodic triggers remain secondary
+///   safeguards for watchdog failure, system restart and uninstall.
 /// </summary>

@@ -251,6 +251,18 @@ public sealed class DnsForwarderServer : IAsyncDisposable
                 return;
             }
 
+            // Independent watchdog health probe: answered LOCALLY, before
+            // any forwarding or classification. No upstream dependency, no
+            // family trust, no route decisions (Phase 3E.3B.2).
+            if (DnsResolverHealthProbe.IsHealthProbe(query))
+            {
+                await _udp!.SendAsync(
+                    DnsResolverHealthProbe.BuildHealthResponse(received.Buffer),
+                    received.RemoteEndPoint,
+                    stopping);
+                return;
+            }
+
             byte[]? upstreamResponse = await ForwardAsync(
                 received.Buffer,
                 query,
@@ -391,6 +403,16 @@ public sealed class DnsForwarderServer : IAsyncDisposable
                         || queryMessage.IsResponse
                         || queryMessage.QuestionCount < 1)
                     {
+                        return;
+                    }
+
+                    // Independent watchdog health probe: answered LOCALLY,
+                    // before any forwarding or classification.
+                    if (DnsResolverHealthProbe.IsHealthProbe(queryMessage))
+                    {
+                        await stream.WriteAsync(
+                            Prefixed(DnsResolverHealthProbe.BuildHealthResponse(query)),
+                            stopping);
                         return;
                     }
 
