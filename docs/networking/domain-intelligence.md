@@ -1,4 +1,4 @@
-# Domain Intelligence (Phases 3E.2A/3E.2B — feature-flagged, DISABLED by default)
+# Domain Intelligence (Phases 3E.2A–3E.3A — feature-flagged, DISABLED by default)
 
 Domain intelligence teaches PathVeer's routing about **specific destinations
 behind Iranian domestic public and private-intranet DNS answers** (for
@@ -51,11 +51,12 @@ Key components:
 |---|---|
 | `DnsForwarderServer` (Core) | Loopback-only UDP+TCP forwarding resolver; raw response forwarding preserves EDNS/DNSSEC/CNAME semantics by construction. |
 | `DomainClassificationPipeline` (Core) | Classifies upstream responses into families; emits route decisions and a `ResponseDisposition` (Release / ReleaseRouteConfirmed / ServfailRouteNotConfirmed). |
-| `DomainFamilyStore` (Core) | Bounded, persisted family/address store (JSON, atomic writes, eviction caps, TTL-bounded expiry). |
-| `RouteDecisionCoordinator` (Core) | Production coordinator: targeted install + confirmation through the Service-owned `IRouteManager`; coalesces concurrent decisions for the same destination; sweep-removes expired routes. |
+| `DomainFamilyStore` (Core) | Bounded, **in-memory** learned family/address store (eviction caps, TTL-bounded expiry; intentionally NOT persisted — restarts are naturally clean; recovery metadata lives in the state store). |
+| `RouteDecisionCoordinator` (Core) | Production coordinator: targeted install + confirmation through the Service-owned `IRouteManager`; coalesces concurrent decisions for the same destination; periodic bounded sweep (TTL expiry + coordinator-owned route cleanup + gateway-change invalidation); persists owned route identities for crash-safe cleanup. |
 | `DomainRoutePolicySource` (Core) | Bridges learned /32s into the runtime observation merge (same ownership path as custom routes), so reconciliation maintains rather than removes them. |
 | `NrptPolicyManager` (Core) | Windows NRPT lifecycle: idempotent activate/deactivate, marker-based ownership, catch-all conflict detection. |
-| `DomainIntelligenceStateStore` (Core) | Minimal activation-state marker (`domain-intelligence-state.json`) for crash recovery. |
+| `IDomainRoutingSafetyContext` (Core) | Live production context (Phase 3E.3A): reads the effective country-prefix dataset from the same `CountryPrefixStore` the observation merge uses, and derives protected subnets from the on-link IPv4 subnets of Up interfaces. (The 3E.2B composition registered a static EMPTY context — corrected: with empty prefixes no domestic family could ever be trusted and no LAN/VPN subnet was protected.) |
+| `DomainIntelligenceStateStore` (Core) | Minimal activation-state + coordinator-owned route identities (`domain-intelligence-state.json`) for crash recovery. |
 | `DomainIntelligenceHostedService` (Service) | Full lifecycle: recovery pass → bind resolver → health-verify → activate NRPT; deactivation in reverse order. |
 
 ## Route-before-response guarantee
@@ -122,21 +123,31 @@ resolution at the local resolver with a **catch-all NRPT rule**
 ## Crash recovery
 
 Three independent layers, so Windows name resolution survives any PathVeer
-termination:
+termination (full design: `docs/networking/domain-intelligence-recovery.md`):
 
 1. **Fallback nameserver inside the rule.** The NRPT rule's nameservers
-   are `127.0.0.1,<operator's previous DNS>`. If PathVeer dies, Windows
-   fails over to the real resolver — DNS keeps working without any extra
-   process. This layer works with zero state and zero next-start.
-2. **Recovery pass on every Service start** (enabled or disabled): if the
-   feature is disabled but `domain-intelligence-state.json` says owned
-   NRPT policy was active, the orphaned owned rules are removed and the
-   marker cleared BEFORE anything else.
-3. **Normal shutdown ordering.** Deactivation removes owned NRPT rules
-   BEFORE the resolver stops, then clears the activation marker.
+   are `@('127.0.0.1','<operator's previous DNS>')` (a real PowerShell
+   array — 3E.3A corrected the previously generated single-string
+   argument, which would have bound ONE invalid nameserver on the live
+   cmdlet). If PathVeer dies, Windows fails over to the real resolver —
+   DNS keeps working without any extra process. This layer works with
+   zero state and zero next-start. Documented Windows behavior:
+   failover happens on failure/timeout; whether the fallback receives
+   queries while the primary is healthy is a live-test item
+   (validation step 10).
+2. **Recovery passes on every Service start** (enabled or disabled):
+   orphaned owned NRPT rules are removed when the feature is disabled
+   but the activation marker says they exist; coordinator-owned learned
+   routes recorded by a previous run are deleted (persisted route
+   identities) — BEFORE anything else.
+3. **Independent Task Scheduler recovery task** (prepared, NOT armed
+   until the next phase): removes ONLY marker-matched owned rules when
+   the PathVeer Service is not operating — boot, service-crash events
+   and a 15-minute catch-all; no resident background process.
 
-The state store persists only the activation fact (no browsing data, no
-learned domains, no credentials).
+The state store persists only the activation fact and the coordinator's
+owned-route identities (no browsing data, no learned domains, no
+credentials).
 
 ## Emergency manual procedure
 
@@ -228,17 +239,19 @@ All keys are optional; the feature is off unless `Enabled=true`.
 
 | Item | Status |
 |---|---|
-| Pipeline classification, disposition, SERVFAIL-on-unconfirmed | ✅ 43/43 domain unit tests |
+| Pipeline classification, disposition, SERVFAIL-on-unconfirmed | ✅ 54/54 domain unit tests (3E.3A included) |
 | Forwarder integrity/SERVFAIL/loopback-only/upstream fallback | ✅ unit tests (loopback sockets) |
-| Coordinator targeted install + confirm, coalescing, expiry sweep | ✅ unit tests (fake route manager) |
-| NRPT lifecycle vs. fake command runner (ownership, conflicts, precision removal) | ✅ unit tests |
-| Composition (disabled no-op, enabled wiring, recovery pass) | ✅ Service.Tests 142/142 |
-| **Live NRPT activation on a real Windows host** | ⚠️ UNVERIFIED — no disposable VM; manual procedure documented above |
-| **Real route-installation confirmation latency** | ⚠️ UNVERIFIED — `RouteConfirmTimeout` set conservatively at 750 ms |
+| Coordinator targeted install + confirm, coalescing, expiry, gateway-change invalidation, owned-route recovery | ✅ unit tests (fake route manager + state store) |
+| NRPT lifecycle vs. fake command runner (ownership, conflicts, precision removal, proper nameserver-array binding) | ✅ unit tests |
+| Composition (disabled no-op, enabled wiring, coordinator injection, live safety context, recovery pass) | ✅ Service.Tests 145/145 |
+| **Live NRPT activation on a real Windows host** | ⚠️ UNVERIFIED — no disposable VM; controlled sequence prepared (`docs/networking/domain-intelligence-validation.md`) |
+| **Real route-installation confirmation latency** | ⚠️ UNVERIFIED — `RouteConfirmTimeout` 750 ms; the coordinator now reports measured `CoordinatorLatency` for the live measurement |
+| Host preflight (read-only, 3E.3A) | ✅ loopback:53 UDP+TCP bindable; no NRPT rules; DNS 192.168.100.1; ICS holds wildcard UDP:53 (does not block loopback) |
 | Prototype validation | ✅ 10/10 PASS (`prototypes/domain-routing-poc`, untracked by design) |
 
 PoC evidence and the prototype are preserved in `prototypes/` (intentionally
-uncommitted). The next step before operator-host activation is a disposable
-Windows VM run: activate NRPT, measure route-install confirmation latency,
-and verify the crash-recovery layers (kill the service mid-activation and
-observe the fallback nameserver + recovery pass).
+uncommitted). The next step is the controlled live validation sequence on
+the operator host (authorized by the Architect, NOT yet executed):
+arm the independent recovery task, install devsign.14 with the feature
+disabled, then walk the 15-step sequence in
+`docs/networking/domain-intelligence-validation.md`.

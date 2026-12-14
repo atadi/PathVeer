@@ -136,26 +136,11 @@ public sealed class NrptPolicyManager(
     {
         string ns = ExtractString(json, "Namespace");
         string? displayName = ExtractOptionalString(json, "DisplayName");
-        string nameServers = ExtractString(json, "NameServers");
+        List<string> servers = ExtractNameServers(json);
 
         if (string.IsNullOrEmpty(ns))
         {
             return null;
-        }
-
-        List<string> servers = [];
-
-        if (!string.IsNullOrEmpty(nameServers) && nameServers != "null")
-        {
-            foreach (string server in nameServers.Split(' ', StringSplitOptions.RemoveEmptyEntries))
-            {
-                string trimmed = server.Trim().Trim('"', ',', '[', ']');
-
-                if (trimmed.Length > 0 && trimmed != "null")
-                {
-                    servers.Add(trimmed);
-                }
-            }
         }
 
         return new NrptRuleInfo(
@@ -163,6 +148,101 @@ public sealed class NrptPolicyManager(
             NameServers: servers,
             DisplayName: displayName,
             Enabled: true);
+    }
+
+    /// <summary>
+    /// Extracts the nameserver list from a Get-DnsClientNrptRule JSON
+    /// property. ConvertTo-Json serializes the string[] either as a JSON
+    /// array (multi-element or single-element) or — for older shapes —
+    /// as a space/comma-separated string. Both forms are handled; a JSON
+    /// array yields every element (the first-quote/second-quote string
+    /// form would truncate multi-element lists to the first server).
+    /// </summary>
+    private static List<string> ExtractNameServers(string json)
+    {
+        const string property = "\"NameServers\"";
+
+        int nameIndex = json.IndexOf(
+            property,
+            StringComparison.OrdinalIgnoreCase);
+
+        if (nameIndex < 0)
+        {
+            return [];
+        }
+
+        int colon = json.IndexOf(':', nameIndex + property.Length);
+
+        if (colon < 0)
+        {
+            return [];
+        }
+
+        int openBracket = json.IndexOf('[', colon);
+        int openQuote = json.IndexOf('"', colon);
+
+        if (openBracket >= 0 && (openQuote < 0 || openBracket < openQuote))
+        {
+            // JSON array form: collect every quoted element until ']'.
+            List<string> elements = [];
+            int cursor = openBracket + 1;
+
+            while (cursor < json.Length)
+            {
+                int closeBracket = json.IndexOf(']', cursor);
+
+                int start = json.IndexOf('"', cursor);
+
+                if (start < 0 || (closeBracket >= 0 && closeBracket < start))
+                {
+                    break;
+                }
+
+                int end = json.IndexOf('"', start + 1);
+
+                if (end < 0)
+                {
+                    break;
+                }
+
+                string element = json[(start + 1)..end];
+
+                if (element.Length > 0)
+                {
+                    elements.Add(element);
+                }
+
+                cursor = end + 1;
+            }
+
+            return elements;
+        }
+
+        // Plain string form (space- and/or comma-separated).
+        string value = openQuote >= 0
+            ? ExtractString(json, "NameServers")
+            : string.Empty;
+
+        if (string.IsNullOrEmpty(value) || value == "null")
+        {
+            return [];
+        }
+
+        List<string> servers = [];
+
+        foreach (string server in value.Split(
+            [' ', ','],
+            StringSplitOptions.RemoveEmptyEntries))
+        {
+            string trimmed = server.Trim().Trim('"', '[', ']');
+
+            if (trimmed.Length > 0 && trimmed != "null")
+            {
+                servers.Add(trimmed);
+            }
+        }
+
+        return servers;
     }
 
     private static string ExtractString(string json, string property)
@@ -242,13 +322,19 @@ public sealed class NrptPolicyManager(
         // operator's previous DNS server as FALLBACK (crash recovery:
         // if the PathVeer resolver dies, Windows fails over to the
         // fallback nameserver and DNS keeps working — no extra process).
+        //
+        // PowerShell array binding: the -NameServers parameter is a
+        // string[]. A single quoted string ('a,b') binds as ONE element
+        // ("a,b" — an invalid server); the list must be passed as a
+        // real PowerShell array @('a','b') so each nameserver binds as
+        // its own element.
         string servers = string.IsNullOrWhiteSpace(_options.NrptFallbackDnsServer)
-            ? localResolverAddress.ToString()
-            : $"{localResolverAddress},{_options.NrptFallbackDnsServer}";
+            ? $"@('{localResolverAddress}')"
+            : $"@('{localResolverAddress}','{_options.NrptFallbackDnsServer}')";
 
         await _commandRunner.RunAsync(
             "Add-DnsClientNrptRule -Namespace '.' " +
-            $"-NameServers '{servers}' " +
+            $"-NameServers {servers} " +
             $"-DisplayName '{marker}' -Comment 'managed; safe to remove'",
             cancellationToken);
 

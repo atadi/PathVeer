@@ -25,13 +25,23 @@ namespace PathVeer.Service.Domains;
 ///   2. stop the forwarder;
 ///   3. clear the activation-state marker.
 ///
-/// Recovery: the activation-state store records owned NRPT policy. On
-/// every service start (enabled or disabled) a recovery pass removes
-/// orphaned owned rules when the feature is disabled — so an unexpected
-/// termination, failed restart or host crash cannot leave Windows name
-/// resolution broken: the NRPT rule additionally carries the operator's
-/// previous DNS server as a FALLBACK nameserver, so Windows fails over
-/// to the real resolver even while PathVeer is down.
+/// Recovery: the activation-state store records owned NRPT policy AND
+/// the route identities the coordinator installed. On every service
+/// start (enabled or disabled) a recovery pass removes orphaned owned
+/// rules when the feature is disabled and deletes learned routes left
+/// by a previous run — so an unexpected termination, failed restart or
+/// host crash cannot leave Windows name resolution broken: the NRPT
+/// rule additionally carries the operator's previous DNS server as a
+/// FALLBACK nameserver, so Windows fails over to the real resolver even
+/// while PathVeer is down. An INDEPENDENT Task Scheduler recovery task
+/// (prepared, armed before activation) removes stale owned rules when
+/// the Service is not operating (see
+/// docs/networking/domain-intelligence-recovery.md).
+///
+/// While running, a bounded sweep (ExpirySweepSeconds) expires family
+/// store entries, removes coordinator-owned routes past their TTL and
+/// invalidates cached confirmations after a gateway change — never a
+/// full reconciliation cycle.
 ///
 /// The forwarder itself NEVER mutates routes: route decisions go through
 /// <see cref="RouteDecisionCoordinator"/> (Service-owned
@@ -48,6 +58,8 @@ public sealed class DomainIntelligenceHostedService : IHostedService
     private readonly ILogger<DomainIntelligenceHostedService> _logger;
     private DnsForwarderServer? _forwarder;
     private bool _nrptActivated;
+    private CancellationTokenSource? _sweepCts;
+    private Task? _sweepLoop;
 
     public DomainIntelligenceHostedService(
         DomainIntelligenceOptions options,
@@ -80,20 +92,30 @@ public sealed class DomainIntelligenceHostedService : IHostedService
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        // RECOVERY PASS: if the feature is disabled but the state store
-        // says NRPT was active (crash/uninstall/disable while active),
-        // remove orphaned owned rules so Windows name resolution is
-        // restored. Runs BEFORE anything else.
+        // STARTUP ROUTE RECOVERY (independent of the feature flag): a
+        // previous run may have left coordinator-owned learned routes
+        // behind (crash, failed restart, disable while active). The
+        // family store is in-memory and empty here, so every recorded
+        // route is stale unless re-learned. Runs BEFORE anything else.
         DomainIntelligenceState state = _stateStore.Load();
 
-        if (!_options.Enabled && state.NrptActive)
+        if (_routeCoordinator is not null && state.OwnedRouteIdentities.Count > 0)
         {
-            await RecoverOrphanedPolicyAsync(cancellationToken);
-            return;
+            await _routeCoordinator.RecoverOwnedRoutesAsync(cancellationToken);
         }
 
+        // NRPT RECOVERY PASS: if the feature is disabled but the state
+        // store says NRPT was active (crash/uninstall/disable while
+        // active), remove orphaned owned rules so Windows name
+        // resolution is restored.
         if (!_options.Enabled)
         {
+            if (state.NrptActive)
+            {
+                await RecoverOrphanedPolicyAsync(cancellationToken);
+                return;
+            }
+
             _logger.LogInformation(
                 "Domain intelligence is disabled; DNS forwarder not started.");
             return;
@@ -134,6 +156,16 @@ public sealed class DomainIntelligenceHostedService : IHostedService
             _forwarder.DisposeAsync().AsTask().GetAwaiter().GetResult();
             _forwarder = null;
             return;
+        }
+
+        // Bounded expiry sweep: family-store TTL expiration,
+        // coordinator-owned route cleanup and gateway-change
+        // invalidation — never a full reconcile cycle.
+        if (_routeCoordinator is not null)
+        {
+            _sweepCts = new CancellationTokenSource();
+            _sweepLoop = Task.Run(
+                () => SweepLoopAsync(_sweepCts.Token));
         }
 
         // Activation ordering: NRPT only AFTER the resolver is healthy.
@@ -202,6 +234,22 @@ public sealed class DomainIntelligenceHostedService : IHostedService
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        // Stop the sweep loop first so it cannot race the teardown.
+        if (_sweepCts is not null)
+        {
+            _sweepCts.Cancel();
+
+            if (_sweepLoop is not null)
+            {
+                try { await _sweepLoop.WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch { /* sweep termination is best-effort */ }
+            }
+
+            _sweepCts.Dispose();
+            _sweepCts = null;
+            _sweepLoop = null;
+        }
+
         if (!_options.Enabled)
         {
             return;
@@ -252,6 +300,32 @@ public sealed class DomainIntelligenceHostedService : IHostedService
             await _forwarder.DisposeAsync();
             _forwarder = null;
             _logger.LogInformation("Domain-intelligence DNS forwarder stopped.");
+        }
+    }
+
+    private async Task SweepLoopAsync(CancellationToken stopping)
+    {
+        int sweepSeconds = _options.ExpirySweepSeconds > 0
+            ? _options.ExpirySweepSeconds
+            : 60;
+
+        using PeriodicTimer timer =
+            new(TimeSpan.FromSeconds(sweepSeconds));
+
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stopping))
+            {
+                await _routeCoordinator!.RemoveExpiredAsync();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal shutdown.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Timer disposed during teardown.
         }
     }
 

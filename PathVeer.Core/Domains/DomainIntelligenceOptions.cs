@@ -64,6 +64,14 @@ public sealed class DomainIntelligenceOptions
     /// </summary>
     public int UpstreamRefreshSeconds { get; set; } = 30;
 
+    /// <summary>
+    /// How often the bounded expiry sweep runs (family-store TTL
+    /// expiration + coordinator-owned route cleanup + gateway-change
+    /// invalidation). Bounded and targeted — never a full reconcile
+    /// cycle. Zero/negative values fall back to the default.
+    /// </summary>
+    public int ExpirySweepSeconds { get; set; } = 60;
+
     /// <summary>Maximum forwarded DNS message size (bytes).</summary>
     public int MaxDnsMessageBytes { get; set; } = 65535;
 

@@ -11,6 +11,12 @@ namespace PathVeer.Core.Domains;
 /// families are excluded; private-intranet addresses are included (that
 /// is the Tamin authentication case).
 ///
+/// Expiry correctness (Phase 3E.3A): addresses past their effective
+/// lifetime are EXCLUDED even before the coordinator's bounded sweep
+/// removes their routes — the desired-state merge therefore never
+/// advertises an expired address, and reconciliation cannot re-install
+/// a route the coordinator is about to delete.
+///
 /// Route safety: these are /32 prefixes only — the classifier has
 /// already rejected protected local/VPN/corporate subnets — so they join
 /// the desired-prefix merge through the SAME ownership path as custom
@@ -29,6 +35,10 @@ public sealed class DomainRoutePolicySource(
         List<string> prefixes = [];
         HashSet<string> seen = new(StringComparer.Ordinal);
 
+        HashSet<string> expired = _store.PeekExpiredAddresses()
+            .Select(address => address.ToString())
+            .ToHashSet(StringComparer.Ordinal);
+
         foreach (DomainFamily family in _store.Snapshot().Values)
         {
             if (family.Verdict != DomainFamilyVerdict.DomesticPublic)
@@ -38,6 +48,11 @@ public sealed class DomainRoutePolicySource(
 
             foreach (DomainFamilyAddress address in family.Addresses)
             {
+                if (expired.Contains(address.Address))
+                {
+                    continue;
+                }
+
                 if (!IPAddress.TryParse(address.Address, out IPAddress? parsed)
                     || parsed.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
                 {

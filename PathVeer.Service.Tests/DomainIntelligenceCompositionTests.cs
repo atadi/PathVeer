@@ -118,6 +118,54 @@ public sealed class DomainIntelligenceCompositionTests : IDisposable
     }
 
     [Fact]
+    public void HostedService_IsConstructedWithTheRouteCoordinator()
+    {
+        // Regression guard (Phase 3E.3A): the hosted service's full
+        // constructor takes the CONCRETE RouteDecisionCoordinator. When
+        // only the interface was registered, MS DI silently fell back to
+        // the shorter constructor and the hosted service ran with NO
+        // coordinator (no expiry sweep, no route recovery). The concrete
+        // registration must make the full constructor resolvable.
+        using ServiceProvider provider = BuildProvider(
+            new Dictionary<string, string?>());
+
+        DomainIntelligenceHostedService hostedService =
+            provider.GetRequiredService<DomainIntelligenceHostedService>();
+
+        System.Reflection.FieldInfo? coordinatorField =
+            typeof(DomainIntelligenceHostedService).GetField(
+                "_routeCoordinator",
+                System.Reflection.BindingFlags.Instance
+                | System.Reflection.BindingFlags.NonPublic);
+
+        Assert.NotNull(coordinatorField);
+
+        RouteDecisionCoordinator? injected =
+            (RouteDecisionCoordinator?)coordinatorField!.GetValue(hostedService);
+
+        Assert.Same(
+            provider.GetRequiredService<IRouteDecisionCoordinator>(),
+            injected);
+    }
+
+    [Fact]
+    public void SafetyContext_IsLiveRuntimeContext()
+    {
+        // Activation-safety correction (Phase 3E.3A): production must
+        // NOT register the static EMPTY safety context — with empty
+        // country prefixes no domestic family can ever be trusted (the
+        // Tamin case could never be learned) and no LAN/VPN subnet was
+        // protected.
+        using ServiceProvider provider = BuildProvider(
+            new Dictionary<string, string?>());
+
+        IDomainRoutingSafetyContext context =
+            provider.GetRequiredService<IDomainRoutingSafetyContext>();
+
+        Assert.IsType<RuntimeDomainRoutingSafetyContext>(context);
+    }
+
+    [Fact]
     public void EnabledConfiguration_GraphBuildsFullyWired()
     {
         // Composition only: the hosted service is never STARTED with the

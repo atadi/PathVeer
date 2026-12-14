@@ -46,7 +46,7 @@ public sealed class NrptPolicyManagerTests
                 // Parse Namespace/NameServers/DisplayName from the command.
                 _rules.Add(new NrptRuleObject(
                     Extract(command, "Namespace"),
-                    Extract(command, "NameServers"),
+                    ExtractNameServersArgument(command),
                     Extract(command, "DisplayName")));
             }
 
@@ -76,6 +76,42 @@ public sealed class NrptPolicyManagerTests
             return end < 0 ? string.Empty : command[start..end];
         }
 
+        /// <summary>
+        /// Mirrors real PowerShell binding: -NameServers @('a','b') is a
+        /// string[] with one element per quoted entry; a single quoted
+        /// string ('a,b') would bind as ONE element ("a,b") — the defect
+        /// the production command must avoid.
+        /// </summary>
+        private static string ExtractNameServersArgument(string command)
+        {
+            int arrayStart = command.IndexOf(
+                "-NameServers @(",
+                StringComparison.Ordinal);
+
+            if (arrayStart >= 0)
+            {
+                int contentStart = arrayStart + "-NameServers @(".Length;
+                int contentEnd = command.IndexOf(')', contentStart);
+
+                if (contentEnd < 0)
+                {
+                    return string.Empty;
+                }
+
+                string content = command[contentStart..contentEnd];
+
+                return string.Join(" ", content.Split(
+                    "',",
+                    StringSplitOptions.RemoveEmptyEntries)
+                    .Select(element => element.Trim().Trim('\''))
+                    .Where(element => element.Length > 0));
+            }
+
+            // Quoted single-string form (the OLD, defective command
+            // shape): binds as ONE element containing the comma.
+            return Extract(command, "NameServers");
+        }
+
         private string Serialize()
         {
             if (_rules.Count == 0)
@@ -84,7 +120,16 @@ public sealed class NrptPolicyManagerTests
             }
 
             string[] objects = [.. _rules.Select(r =>
-                $$"""{"Namespace":"{{r.Namespace}}","NameServers":"{{r.NameServers}}","DisplayName":"{{r.DisplayName}}"}""")];
+            {
+                string[] servers = r.NameServers.Split(
+                    [' ', ','],
+                    StringSplitOptions.RemoveEmptyEntries);
+
+                string serversJson = string.Join(",", servers
+                    .Select(server => $"\"{server}\""));
+
+                return $$"""{"Namespace":"{{r.Namespace}}","NameServers":[{{serversJson}}],"DisplayName":"{{r.DisplayName}}"}""";
+            })];
 
             return "[" + string.Join(",", objects) + "]";
         }
@@ -155,10 +200,33 @@ public sealed class NrptPolicyManagerTests
             runner.ExecutedCommands,
             c => c.Contains("Add-DnsClientNrptRule"));
 
+        // The nameservers MUST be a real PowerShell array: a single
+        // quoted string ('127.0.0.1,192.168.100.1') would bind as ONE
+        // invalid nameserver element on the live cmdlet.
         Assert.Contains(
-            "127.0.0.1,192.168.100.1",
+            "-NameServers @('127.0.0.1','192.168.100.1')",
             addCommand,
             StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ActivateAsync_NameserversAreProperlyBoundElements()
+    {
+        // Regression guard for the live-cmdlet binding defect: with the
+        // old command ('127.0.0.1,192.168.100.1') the fake binds ONE
+        // invalid server; with the array form each entry binds as its
+        // own element and the round-trip rule carries both servers.
+        FakeNrptCommandRunner runner = new();
+        NrptPolicyManager manager = new(Options(), runner);
+
+        await manager.ActivateAsync(IPAddress.Loopback);
+
+        IReadOnlyList<NrptRuleInfo> rules = await manager.GetRulesAsync();
+
+        NrptRuleInfo rule = Assert.Single(rules);
+        Assert.Equal(2, rule.NameServers.Count);
+        Assert.Contains("127.0.0.1", rule.NameServers);
+        Assert.Contains("192.168.100.1", rule.NameServers);
     }
 
     [Fact]
@@ -176,7 +244,10 @@ public sealed class NrptPolicyManagerTests
             runner.ExecutedCommands,
             c => c.Contains("Add-DnsClientNrptRule"));
 
-        Assert.Contains("-NameServers '127.0.0.1'", addCommand);
+        Assert.Contains(
+            "-NameServers @('127.0.0.1')",
+            addCommand,
+            StringComparison.Ordinal);
     }
 
     [Fact]

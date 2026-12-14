@@ -288,9 +288,13 @@ public sealed class DomainClassificationPipeline
         }
         catch (TimeoutException)
         {
+            // Bounded confirmation deadline exceeded: the pipeline treats
+            // this as NOT CONFIRMED — the caller releases SERVFAIL for
+            // the response (fail-CLOSED; never a fail-open release of an
+            // unprepared private-intranet answer).
             return new RouteDecisionResult(
                 Confirmed: false,
-                Reason: "route-confirmation timeout (fail-open)",
+                Reason: "route-confirmation deadline exceeded (fail-closed: SERVFAIL)",
                 CoordinatorLatency: _options.RouteConfirmTimeout);
         }
     }

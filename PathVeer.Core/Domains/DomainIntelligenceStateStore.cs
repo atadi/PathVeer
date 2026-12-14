@@ -22,6 +22,15 @@ public sealed record DomainIntelligenceState
 
     /// <summary>Namespaces covered by owned rules (forensics/cleanup).</summary>
     public IReadOnlyList<string> OwnedNamespaces { get; init; } = [];
+
+    /// <summary>
+    /// Identities (prefix|nexthop|ifindex) of the /32 routes the
+    /// RouteDecisionCoordinator installed and has not yet removed — the
+    /// minimal recovery metadata that lets an independent cleanup pass
+    /// remove stale learned routes after a crash or restart. Route
+    /// identities only: NO browsing data, NO domains.
+    /// </summary>
+    public IReadOnlyList<string> OwnedRouteIdentities { get; init; } = [];
 }
 
 /// <summary>

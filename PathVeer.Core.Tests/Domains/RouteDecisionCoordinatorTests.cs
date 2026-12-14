@@ -257,6 +257,13 @@ public sealed class RouteDecisionCoordinatorTests
             IPAddress.Parse("10.19.171.121"),
             0); // TTL 0 → effective lifetime 1 second
 
+        // Install the learned route (the route exists because the
+        // coordinator installed it — ownership evidence is recorded).
+        RouteDecisionResult installed = await coordinator
+            .RequestDirectRouteAsync(Request("10.19.171.121"));
+
+        Assert.True(installed.Confirmed);
+
         // Nothing expired yet.
         Assert.Equal(0, await coordinator.RemoveExpiredAsync());
 
@@ -276,7 +283,211 @@ public sealed class RouteDecisionCoordinatorTests
             .RequestDirectRouteAsync(Request("10.19.171.121"));
 
         Assert.True(reRequest.Confirmed);
-        Assert.Equal(1, manager.InstallCalls);
+        Assert.Equal(2, manager.InstallCalls);
+    }
+
+    [Fact]
+    public async Task RemoveExpired_SkipsAddressesWithRemainingClaims()
+    {
+        // Shared CDN address claimed by TWO trusted families: one
+        // expires, the other still claims it — the route must survive.
+        MutableClock clock = new();
+        DomainFamilyStore store = CreateStore(clock);
+        (RouteDecisionCoordinator coordinator, FakeRouteManager manager) =
+            CreateCoordinator(store);
+
+        store.Upsert(
+            "gone.example",
+            DomainFamilyVerdict.DomesticPublic,
+            IPAddress.Parse("10.19.171.122"),
+            0);
+        store.Upsert(
+            "shared.example",
+            DomainFamilyVerdict.DomesticPublic,
+            IPAddress.Parse("10.19.171.122"),
+            3600); // long-lived claim on the SAME address
+
+        await coordinator.RequestDirectRouteAsync(Request("10.19.171.122"));
+
+        clock.Now = clock.Now.AddMinutes(5);
+
+        Assert.Equal(0, await coordinator.RemoveExpiredAsync());
+
+        // The route survives (valid remaining claim).
+        Assert.Contains(
+            manager.Routes,
+            r => r.DestinationPrefix == "10.19.171.122/32");
+        Assert.Equal(0, manager.DeleteCalls);
+    }
+
+    [Fact]
+    public async Task RemoveExpired_DoesNotTouchUntrackedRoutes()
+    {
+        // A /32 for an expired address that the coordinator did NOT
+        // install (e.g., a manually configured route) must never be
+        // deleted by the sweep.
+        MutableClock clock = new();
+        DomainFamilyStore store = CreateStore(clock);
+        FakeRouteManager manager = new();
+        (RouteDecisionCoordinator coordinator, _) =
+            CreateCoordinator(store, routeManager: manager);
+
+        store.Upsert(
+            "gone.example",
+            DomainFamilyVerdict.DomesticPublic,
+            IPAddress.Parse("10.19.171.123"),
+            0);
+
+        // A route for the same prefix installed by something else.
+        manager.Routes.Add(new SystemRoute
+        {
+            DestinationPrefix = "10.19.171.123/32",
+            NextHop = IPAddress.Parse("192.168.100.1"),
+            InterfaceIndex = 25,
+            RouteMetric = 5
+        });
+
+        clock.Now = clock.Now.AddMinutes(5);
+
+        Assert.Equal(0, await coordinator.RemoveExpiredAsync());
+
+        // The untracked route survives.
+        Assert.Contains(
+            manager.Routes,
+            r => r.DestinationPrefix == "10.19.171.123/32");
+        Assert.Equal(0, manager.DeleteCalls);
+    }
+
+    [Fact]
+    public async Task GatewayChange_InvalidatesConfirmations_AndRemovesOldGatewayRoutes()
+    {
+        MutableClock clock = new();
+        DomainFamilyStore store = CreateStore(clock);
+        (RouteDecisionCoordinator coordinator, FakeRouteManager manager) =
+            CreateCoordinator(store);
+
+        RouteDecisionResult confirmed = await coordinator
+            .RequestDirectRouteAsync(Request("10.19.171.120"));
+
+        Assert.True(confirmed.Confirmed);
+
+        // The applied gateway changes (VPN/network change) and the
+        // effective table no longer holds the old-gateway route.
+        string newStatePath = SeedState("192.168.100.254", 26);
+        ReplaceCoordinatorState(coordinator, newStatePath);
+        manager.Routes.Clear();
+
+        // Cached confirmations MUST NOT certify the outdated route: the
+        // sweep invalidates them, so the next request re-installs under
+        // the current gateway instead of short-circuiting.
+        await coordinator.RemoveExpiredAsync();
+
+        RouteDecisionResult reConfirmed = await coordinator
+            .RequestDirectRouteAsync(Request("10.19.171.120"));
+
+        Assert.True(reConfirmed.Confirmed);
+        Assert.Equal(2, manager.InstallCalls);
+
+        SystemRoute installed = Assert.Single(
+            manager.Routes,
+            r => r.DestinationPrefix == "10.19.171.120/32");
+        Assert.Equal("192.168.100.254", installed.NextHop.ToString());
+        Assert.Equal(26u, (uint)installed.InterfaceIndex);
+    }
+
+    [Fact]
+    public async Task Install_ReportsMeasuredCoordinatorLatency()
+    {
+        DomainFamilyStore store = CreateStore();
+        (RouteDecisionCoordinator coordinator, _) = CreateCoordinator(store);
+
+        RouteDecisionResult result = await coordinator.RequestDirectRouteAsync(
+            Request("10.19.171.120"));
+
+        Assert.True(result.Confirmed);
+        Assert.True(
+            result.CoordinatorLatency > TimeSpan.Zero,
+            "the coordinator must report the measured install+confirm " +
+            "latency (used for the live route-installation measurement)");
+    }
+
+    [Fact]
+    public async Task RecoverOwnedRoutes_RemovesRoutesLeftByPreviousRun()
+    {
+        // Run 1: install a learned route; ownership is persisted in the
+        // domain-intelligence state store.
+        DomainFamilyStore store = CreateStore();
+        string dataDirectory = Path.Combine(
+            Path.GetTempPath(),
+            "PathVeer.RouteCoordinatorTests",
+            Guid.NewGuid().ToString("n"));
+        Directory.CreateDirectory(dataDirectory);
+
+        string statePath = Path.Combine(dataDirectory, "state.json");
+        File.WriteAllText(statePath, System.Text.Json.JsonSerializer.Serialize(
+            new PathVeerState
+            {
+                Enabled = true,
+                Gateway = "192.168.100.1",
+                InterfaceIndex = 25
+            }));
+
+        string domainStatePath = Path.Combine(
+            dataDirectory,
+            "domain-intelligence-state.json");
+        var domainStateStore = new DomainIntelligenceStateStore(domainStatePath);
+
+        FakeRouteManager manager = new();
+        RouteDecisionCoordinator first = new(
+            manager,
+            new StateRepository(statePath),
+            store,
+            domainStateStore);
+
+        RouteDecisionResult installed = await first.RequestDirectRouteAsync(
+            Request("10.19.171.124"));
+
+        Assert.True(installed.Confirmed);
+        Assert.Single(
+            domainStateStore.Load().OwnedRouteIdentities,
+            identity => identity.Contains("10.19.171.124/32"));
+
+        // Run 2 (fresh coordinator, empty family store — restart):
+        // recovery must remove the route left behind.
+        FakeRouteManager restartedManager = new();
+        restartedManager.Routes.Add(new SystemRoute
+        {
+            DestinationPrefix = "10.19.171.124/32",
+            NextHop = IPAddress.Parse("192.168.100.1"),
+            InterfaceIndex = 25,
+            RouteMetric = 5
+        });
+
+        RouteDecisionCoordinator second = new(
+            restartedManager,
+            new StateRepository(statePath),
+            CreateStore(),
+            domainStateStore);
+
+        int recovered = await second.RecoverOwnedRoutesAsync();
+
+        Assert.Equal(1, recovered);
+        Assert.DoesNotContain(
+            restartedManager.Routes,
+            r => r.DestinationPrefix == "10.19.171.124/32");
+        Assert.Empty(domainStateStore.Load().OwnedRouteIdentities);
+    }
+
+    private static void ReplaceCoordinatorState(
+        RouteDecisionCoordinator coordinator,
+        string statePath)
+    {
+        System.Reflection.FieldInfo? field = typeof(RouteDecisionCoordinator)
+            .GetField("_stateRepository", System.Reflection.BindingFlags.Instance
+                | System.Reflection.BindingFlags.NonPublic);
+
+        Assert.NotNull(field);
+        field!.SetValue(coordinator, new StateRepository(statePath));
     }
 
     [Fact]

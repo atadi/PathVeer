@@ -12,12 +12,16 @@ public sealed record DomainFamilyCollection
 }
 
 /// <summary>
-/// Persistence + bounded ownership for learned domain families.
+/// Bounded in-memory ownership for learned domain families.
 ///
-/// Storage follows the validated JsonStore conventions (atomic,
-/// path-locked) in a dedicated document beside the DNS cache. Mutations
-/// are applied in-memory and flushed on change; bounded by
-/// <see cref="DomainIntelligenceOptions"/> limits.
+/// NOTE (Phase 3E.3A honesty correction): the store is INTENTIONALLY
+/// memory-only — nothing is written to disk. Learned families and
+/// addresses are re-learned from DNS traffic after a Service restart;
+/// the persisted recovery metadata lives in
+/// <see cref="DomainIntelligenceStateStore"/> (activation marker +
+/// coordinator-owned route identities only). This keeps restarts and
+/// feature-disable cycles naturally clean (no stale learned state) and
+/// matches the "clean baseline" requirement for controlled validation.
 ///
 /// Route-ownership semantics: an address may be claimed by multiple
 /// families (shared CDN); a family losing its claim only removes the
@@ -263,6 +267,60 @@ public sealed class DomainFamilyStore
                 if (kept.Count != value.Addresses.Count)
                 {
                     _families[family] = value with { Addresses = kept };
+                }
+            }
+
+            return expired;
+        }
+    }
+
+    /// <summary>
+    /// Non-mutating snapshot of the addresses that WOULD expire right
+    /// now (same lifetime evaluation as <see cref="Expire"/>). Used by
+    /// the route policy source so the desired-state merge never
+    /// advertises an expired address in the window before the bounded
+    /// sweep removes it — reconciliation therefore cannot re-install an
+    /// address the coordinator is about to delete.
+    /// </summary>
+    public IReadOnlyList<IPAddress> PeekExpiredAddresses()
+    {
+        lock (_lock)
+        {
+            DateTimeOffset now = _clock();
+            List<IPAddress> expired = [];
+
+            foreach (DomainFamily value in _families.Values)
+            {
+                bool familyExpired = now - value.LastUsedAtUtc
+                    > _options.FamilyLifetime;
+
+                foreach (DomainFamilyAddress address in value.Addresses)
+                {
+                    if (familyExpired)
+                    {
+                        if (IPAddress.TryParse(address.Address, out IPAddress? familyParsed))
+                        {
+                            expired.Add(familyParsed);
+                        }
+
+                        continue;
+                    }
+
+                    TimeSpan lifetime = TimeSpan.FromSeconds(
+                        Math.Max(
+                            address.LastDnsTtlSeconds,
+                            1));
+
+                    if (lifetime > _options.MaxAddressLifetime)
+                    {
+                        lifetime = _options.MaxAddressLifetime;
+                    }
+
+                    if (now - address.LastResolvedUtc > lifetime
+                        && IPAddress.TryParse(address.Address, out IPAddress? parsed))
+                    {
+                        expired.Add(parsed);
+                    }
                 }
             }
 

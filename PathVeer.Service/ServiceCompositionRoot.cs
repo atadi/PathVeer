@@ -145,15 +145,33 @@ public static class ServiceCompositionRoot
             serviceProvider => new DomainIntelligenceStateStore(
                 Path.Combine(dataDirectory, "domain-intelligence-state.json")));
         services.AddSingleton<PublicSuffixList>(PublicSuffixList.LoadEmbedded());
-        services.AddSingleton<IRouteDecisionCoordinator, RouteDecisionCoordinator>();
+
+        // Concrete registration REQUIRED: the hosted service's full
+        // constructor takes the concrete coordinator; registering only
+        // the interface would make MS DI silently fall back to the
+        // no-coordinator constructor (no sweep, no route recovery).
+        services.AddSingleton<RouteDecisionCoordinator>();
+        services.AddSingleton<IRouteDecisionCoordinator>(
+            serviceProvider =>
+                serviceProvider.GetRequiredService<RouteDecisionCoordinator>());
         services.AddSingleton<IDomainRoutePolicySource, DomainRoutePolicySource>();
         services.AddSingleton<IManualDomainOverrideSource>(new EmptyManualDomainOverrideSource());
         services.AddSingleton<INrptCommandRunner, WindowsNrptCommandRunner>();
         services.AddSingleton<NrptPolicyManager>();
-        services.AddSingleton<IDomainRoutingSafetyContext>(
-            new StaticDomainRoutingSafetyContext(
-                countryPrefixes: [],
-                protectedSubnets: []));
+
+        // LIVE safety context (Phase 3E.3A activation-safety correction):
+        // the previous static EMPTY context could never establish
+        // domestic trust (every domestic public answer was treated as a
+        // foreign answer and invalidated the family) and protected no
+        // LAN/VPN subnets. This context reads the same country-prefix
+        // dataset the runtime observation merge uses and derives the
+        // protected subnets from the live on-link IPv4 subnets.
+        services.AddSingleton<IDomainRoutingSafetyContext>(serviceProvider =>
+            new RuntimeDomainRoutingSafetyContext(
+                serviceProvider.GetRequiredService<CountryPrefixStore>(),
+                serviceProvider.GetRequiredService<Func<DirectCountryCode>>(),
+                serviceProvider.GetService<
+                    ILogger<RuntimeDomainRoutingSafetyContext>>()));
         services.AddSingleton<DomainClassificationPipeline>();
 
         // The production upstream resolver: null → the forwarder follows
