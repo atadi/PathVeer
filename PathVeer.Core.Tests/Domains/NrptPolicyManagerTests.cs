@@ -119,6 +119,10 @@ public sealed class NrptPolicyManagerTests
                 return "[]";
             }
 
+            // Mirrors the REAL Get-DnsClientNrptRule output AFTER the
+            // Select-Object normalization: Namespace/NameServers are
+            // ALWAYS JSON string arrays (even single-element), DisplayName
+            // a string or null.
             string[] objects = [.. _rules.Select(r =>
             {
                 string[] servers = r.NameServers.Split(
@@ -128,7 +132,12 @@ public sealed class NrptPolicyManagerTests
                 string serversJson = string.Join(",", servers
                     .Select(server => $"\"{server}\""));
 
-                return $$"""{"Namespace":"{{r.Namespace}}","NameServers":[{{serversJson}}],"DisplayName":"{{r.DisplayName}}"}""";
+                string namespaceJson = $"[\"{r.Namespace}\"]";
+                string displayJson = r.DisplayName is null
+                    ? "null"
+                    : $"\"{r.DisplayName}\"";
+
+                return $$"""{"Namespace":{{namespaceJson}},"NameServers":[{{serversJson}}],"DisplayName":{{displayJson}}}""";
             })];
 
             return "[" + string.Join(",", objects) + "]";

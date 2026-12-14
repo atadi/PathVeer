@@ -64,12 +64,23 @@ public sealed class NrptPolicyManager(
 
     /// <summary>
     /// Enumerates current NRPT rules via Get-DnsClientNrptRule (JSON).
+    ///
+    /// Phase 3E.3B live finding: the raw cmdlet objects are CIM instances;
+    /// ConvertTo-Json serializes them with a huge CimClass schema block
+    /// whose FIRST "Namespace"/"DisplayName" occurrences are schema
+    /// metadata (null values), and the actual Namespace/NameServers are
+    /// ARRAYS. The project rule parser therefore normalizes the projection
+    /// first (Select-Object Namespace, NameServers, DisplayName) so the
+    /// JSON carries exactly the properties we parse, in a stable shape
+    /// across PowerShell 5.1 and 7.
     /// </summary>
     public async Task<IReadOnlyList<NrptRuleInfo>> GetRulesAsync(
         CancellationToken cancellationToken = default)
     {
         string output = await _commandRunner.RunAsync(
-            "Get-DnsClientNrptRule | ConvertTo-Json -Depth 4 -Compress",
+            "Get-DnsClientNrptRule | " +
+            "Select-Object Namespace, NameServers, DisplayName | " +
+            "ConvertTo-Json -Depth 4 -Compress",
             cancellationToken);
 
         if (string.IsNullOrWhiteSpace(output)
@@ -134,7 +145,12 @@ public sealed class NrptPolicyManager(
 
     private static NrptRuleInfo? ParseRule(string json)
     {
-        string ns = ExtractString(json, "Namespace");
+        // With the Select-Object normalization the shape is stable:
+        //   {"Namespace":["."],"NameServers":["127.0.0.1","172.19.0.2"],
+        //    "DisplayName":"PathVeer Domain Intelligence (managed)"}
+        // Namespace/NameServers are string[] (always JSON arrays even for
+        // a single element); DisplayName is a string or null.
+        string ns = ExtractFirstValue(json, "Namespace");
         string? displayName = ExtractOptionalString(json, "DisplayName");
         List<string> servers = ExtractNameServers(json);
 
@@ -148,6 +164,57 @@ public sealed class NrptPolicyManager(
             NameServers: servers,
             DisplayName: displayName,
             Enabled: true);
+    }
+
+    /// <summary>
+    /// Extracts the FIRST string element of a JSON-array property value
+    /// (falls back to the plain string form for older shapes).
+    /// </summary>
+    private static string ExtractFirstValue(string json, string property)
+    {
+        const string propertyKey = "\"";
+        string needle = propertyKey + property + "\"";
+
+        int nameIndex = json.IndexOf(
+            needle,
+            StringComparison.OrdinalIgnoreCase);
+
+        if (nameIndex < 0)
+        {
+            return "";
+        }
+
+        int colon = json.IndexOf(':', nameIndex + needle.Length);
+
+        if (colon < 0)
+        {
+            return "";
+        }
+
+        // Array form: ["value", ...] (or ["value"]).
+        int openBracket = json.IndexOf('[', colon);
+        int openQuote = json.IndexOf('"', colon);
+
+        if (openBracket >= 0 && (openQuote < 0 || openBracket < openQuote))
+        {
+            int firstElementStart = json.IndexOf('"', openBracket);
+            int closeBracket = json.IndexOf(']', openBracket);
+
+            if (firstElementStart >= 0
+                && (closeBracket < 0 || firstElementStart < closeBracket))
+            {
+                int elementEnd = json.IndexOf('"', firstElementStart + 1);
+
+                if (elementEnd > firstElementStart)
+                {
+                    return json[(firstElementStart + 1)..elementEnd];
+                }
+            }
+
+            return "";
+        }
+
+        return ExtractString(json, property);
     }
 
     /// <summary>
@@ -338,17 +405,36 @@ public sealed class NrptPolicyManager(
             $"-DisplayName '{marker}' -Comment 'managed; safe to remove'",
             cancellationToken);
 
-        // Verify.
-        IReadOnlyList<NrptRuleInfo> verify =
-            await GetRulesAsync(cancellationToken);
+        // Verify. The NRPT provider writes through the WMI/CIM stack; the
+        // new rule can be briefly invisible to a fresh Get-DnsClientNrptRule
+        // process (observed live, Phase 3E.3B) — retry bounded.
+        NrptRuleInfo? verifiedOwned = null;
 
-        IReadOnlyList<NrptRuleInfo> verifiedOwned = GetOwnedRules(verify);
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (attempt > 0)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
+            }
 
-        if (verifiedOwned.Count == 0)
+            IReadOnlyList<NrptRuleInfo> verify =
+                await GetRulesAsync(cancellationToken);
+
+            verifiedOwned = GetOwnedRules(verify).FirstOrDefault();
+
+            if (verifiedOwned is not null)
+            {
+                break;
+            }
+        }
+
+        if (verifiedOwned is null)
         {
             return new NrptActivationResult(
                 Success: false,
-                FailureReason: "The owned NRPT rule was not found after creation.",
+                FailureReason:
+                    "The owned NRPT rule was not found after creation " +
+                    "(bounded retry exhausted).",
                 AlreadyActive: false,
                 OwnedNamespaces: []);
         }
@@ -357,7 +443,7 @@ public sealed class NrptPolicyManager(
             Success: true,
             FailureReason: null,
             AlreadyActive: false,
-            OwnedNamespaces: verifiedOwned.Select(r => r.Namespace).ToArray());
+            OwnedNamespaces: [verifiedOwned.Namespace]);
     }
 
     /// <summary>
