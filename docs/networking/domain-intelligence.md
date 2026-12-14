@@ -244,17 +244,36 @@ All keys are optional; the feature is off unless `Enabled=true`.
 |---|---|
 | Pipeline classification, disposition, SERVFAIL-on-unconfirmed | ✅ 54/54 domain unit tests (3E.3A included) |
 | Forwarder integrity/SERVFAIL/loopback-only/upstream fallback | ✅ unit tests (loopback sockets) |
-| Coordinator targeted install + confirm, coalescing, expiry, gateway-change invalidation, owned-route recovery | ✅ unit tests (fake route manager + state store) |
-| NRPT lifecycle vs. fake command runner (ownership, conflicts, precision removal, proper nameserver-array binding) | ✅ unit tests |
-| Composition (disabled no-op, enabled wiring, coordinator injection, live safety context, recovery pass) | ✅ Service.Tests 145/145 |
-| **Live NRPT activation on a real Windows host** | ⚠️ UNVERIFIED — no disposable VM; controlled sequence prepared (`docs/networking/domain-intelligence-validation.md`) |
-| **Real route-installation confirmation latency** | ⚠️ UNVERIFIED — `RouteConfirmTimeout` 750 ms; the coordinator now reports measured `CoordinatorLatency` for the live measurement |
-| Host preflight (read-only, 3E.3A) | ✅ loopback:53 UDP+TCP bindable; no NRPT rules; DNS 192.168.100.1; ICS holds wildcard UDP:53 (does not block loopback) |
+| Coordinator targeted install + confirm, coalescing, expiry, gateway-change invalidation, owned-route recovery | ✅ unit tests + **live DI-graph verification** (fail-closed disposition observed live) |
+| NRPT lifecycle (ownership, conflicts, `-Name` removal, array nameservers) | ✅ unit tests + **live**: activation, idempotent re-activation, deactivation, recovery-pass cleanup all executed on the operator host |
+| Composition (disabled no-op, coordinator injection, live safety context, IHostedService registration) | ✅ Service.Tests 147/147 |
+| **Live end-to-end activation on the operator host (3E.3B)** | ❌ **BLOCKED — the SharedAccess (Hyper-V/WSL NAT, `ipnathlp.dll`) DNS proxy intercepts ALL port-53 UDP traffic on this host (packet-proven: source port + transaction ID preserved across `127.0.0.1` → `172.19.0.1` translation; a fresh test listener on 127.0.0.1:53 AND 127.0.0.2:53 never receives its own directly-sent query). PathVeer's loopback:53 resolver can never receive a query while the NAT DNS proxy is active — activation would silently bypass classification.** |
+| Host preflight (read-only, 3E.3B) | ✅ recorded; bind-level port checks are insufficient — the conflict is a functional WFP interception, not a bind conflict |
+| Installer (3E.3B) | ✅ devsign.14: stale embedded install script fixed (config preservation + Tray quiescence now actually ship); live upgrade executed 4× with config/registration preserved |
+| Real route-installation confirmation latency | ⚠️ UNMEASURED — no legitimate private-intranet coordination could be driven through the live pipeline (blocked by the NAT proxy); deferred to 3E.3C on an unblocked host |
 | Prototype validation | ✅ 10/10 PASS (`prototypes/domain-routing-poc`, untracked by design) |
 
-PoC evidence and the prototype are preserved in `prototypes/` (intentionally
-uncommitted). The next step is the controlled live validation sequence on
-the operator host (authorized by the Architect, NOT yet executed):
-arm the independent recovery task, install devsign.14 with the feature
-disabled, then walk the 15-step sequence in
-`docs/networking/domain-intelligence-validation.md`.
+**3E.3B live-validation conclusions (operator host):**
+
+1. The corrected implementation behaves correctly wherever it could be
+   exercised live: service lifecycle ordering, NRPT activation
+   (create → verify → persist), idempotent re-activation, clean
+   deactivation (`-Name` removal), recovery passes, the independent
+   Task Scheduler task (SYSTEM, boot + crash-event + 15-minute
+   triggers, bounded no-op runs), normal-disable DNS restoration, and
+   the fail-closed coordinator disposition (live DI-graph run).
+2. The **activation blocker** is environmental: the SharedAccess NAT
+   DNS proxy (required by Hyper-V "Default Switch"/WSL networking)
+   intercepts port 53 host-wide. Resolving it requires an operator/
+   Architect decision (disable the NAT DNS proxy, move WSL/Hyper-V
+   networking off the default NAT, or validate on a disposable VM) —
+   all outside this phase's restrictions.
+3. The NRPT fallback-nameserver design ALSO has a live-verified cost:
+   after primary outages, the Windows DNS client can park on the
+   fallback nameserver until `Clear-DnsClientCache`/adapter events —
+   coverage is non-deterministic after failures even where the
+   resolver is reachable.
+
+The next step before any operator-host activation is either a
+disposable Windows VM run or an operator-authorized decision on the
+NAT DNS proxy.

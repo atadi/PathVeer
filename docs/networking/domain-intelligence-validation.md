@@ -1,6 +1,7 @@
 # Domain Intelligence — Controlled Live Validation and Tamin Acceptance
-(Phase 3E.3A preparation — NOTHING below has been executed. Execution
-requires the Architect's explicit next-phase authorization.)
+(Phase 3E.3A preparation; EXECUTED in 3E.3B — see the 3E.3B live
+findings at the end. NOTHING below authorizes execution without the
+Architect's explicit phase authorization.)
 
 ## 0. Preconditions and prepared artifacts
 
@@ -192,3 +193,54 @@ Operator demo (must succeed end-to-end):
 Unrelated connectivity must be preserved throughout (foreign traffic
 tunneled; other domestic sites unaffected; the protected LAN/VPN
 subnets never receive learned routes).
+
+## 3. Phase 3E.3B live findings (operator host, 2026-12-14)
+
+The 15-step sequence was executed through step 5 and the activation
+gate (step 6). Outcome: **blocked by an environmental port-53
+conflict**; restoration completed per the activation-gate rule.
+
+- **Installation (steps 1–4) — all VERIFIED.** Backup, recovery-task
+  arming, 4 upgrade cycles to `devsign.14`, config/registration
+  preservation (after fixing two packaging defects: a stale embedded
+  install script and Tray quiescence never ported to the canonical
+  script), IPC/routing/DNS unchanged with the feature disabled.
+- **Activation (step 6) — PARTIALLY VERIFIED then FAILED.** The
+  resolver bound loopback:53 (UDP+TCP), health verification passed,
+  NRPT activated (create → verify → persist, idempotent re-runs) — but
+  **Windows DNS requests never reached PathVeer** (step-6 gate).
+- **Root cause (packet-proven):** the SharedAccess NAT DNS proxy
+  (`ipnathlp.dll`, required by the Hyper-V "Default Switch"/WSL
+  networking on this host) intercepts ALL port-53 UDP traffic via WFP —
+  destination address independent (127.0.0.1 AND 127.0.0.2 test
+  listeners never receive their own directly-sent queries) — and
+  proxies it to its configured resolver (source port + transaction ID
+  preserved). PathVeer's classification pipeline can never run.
+- **Family classification (step 6/9) — CONDITIONAL:** the DI-graph
+  pipeline + runtime safety context were verified live (real prefix
+  dataset: 1970 prefixes; Tamin public answers → DomesticPublic;
+  private answer → Install decision; fail-closed SERVFAIL disposition
+  when the install is refused) — but never through the live forwarder
+  (blocked above).
+- **Fallback behavior (step 10) — VERIFIED (the concern is real):**
+  with two nameservers in the NRPT rule, the Windows DNS client can
+  park on the FALLBACK after primary outages until
+  `Clear-DnsClientCache`/adapter events — the fallback does not
+  guarantee deterministic coverage and does not guarantee
+  deterministic recovery either.
+- **Latency (step 11) — UNMEASURED:** no live coordination could be
+  driven through the pipeline (blocked); deferred to 3E.3C on an
+  unblocked host.
+- **Disable/recovery (step 13) — VERIFIED:** normal disable removed
+  the owned NRPT rule via the service's own teardown (the `-Name`
+  fix), left no learned routes, and restored ordinary DNS;
+  the independent recovery task executed correctly (bounded no-op
+  runs with `LastTaskResult=0`).
+- **Final state:** devsign.14 left installed with Domain Intelligence
+  DISABLED, no NRPT rules, Service/Tray/IPC/routing/Tamin custom
+  routes intact, recovery task left ARMED (harmless no-op without
+  owned rules; safety net for the next phase).
+
+**3E.3C cannot run on this host** until the NAT DNS proxy conflict is
+resolved (operator decision: disable the Hyper-V/WSL NAT DNS proxy,
+change WSL networking mode, or use a disposable VM).
