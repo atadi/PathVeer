@@ -114,14 +114,23 @@ try {
         "Proceeding with removal (service=$serviceStatus, " +
         "stateNrptActive=$nrptActive, force=$Force).")
 
-    # 4. Remove ONLY the owned rules. Namespace is taken from the rule
-    #    itself, so unrelated rules (any other namespace or display
-    #    name) are never touched.
+    # 4. Remove ONLY the owned rules. Removal is by the rule's NAME (its
+    #    identity GUID) on current Windows builds — Remove-DnsClientNrptRule
+    #    has NO -Namespace parameter there (live-verified, Phase 3E.3B);
+    #    -Namespace is kept as a fallback for older builds. Unrelated
+    #    rules (any other name/display name) are never touched.
     $removed = 0
     foreach ($rule in $owned) {
-        Remove-DnsClientNrptRule -Namespace $rule.Namespace -Force
+        $ruleName = $rule.Name
+        if ($ruleName) {
+            Remove-DnsClientNrptRule -Name $ruleName -Force
+        }
+        else {
+            Remove-DnsClientNrptRule -Namespace $rule.Namespace -Force
+        }
+
         $removed++
-        Write-RecoveryLog "Removed owned NRPT rule (namespace '$($rule.Namespace)')."
+        Write-RecoveryLog "Removed owned NRPT rule (namespace '$($rule.Namespace)', name '$ruleName')."
     }
 
     # 5. Verify.
