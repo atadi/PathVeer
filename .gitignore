@@ -83,3 +83,6 @@ workers/dev-proxy/cf_env.txt
 PathVeerDevelopmentRootCA.cer
 PathVeerDevCodeSign.cer
 dev-signing-backup-*.pfx
+
+# Phase 3E.1 prototype evidence: preserved locally, intentionally NOT committed (docs describe it as untracked by design).
+prototypes/
