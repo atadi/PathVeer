@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 
 namespace PathVeer.Core.Domains.Nrpt;
 
@@ -7,7 +8,8 @@ public sealed record NrptRuleInfo(
     string Namespace,
     IReadOnlyList<string> NameServers,
     string? DisplayName,
-    bool Enabled);
+    bool Enabled,
+    string? Name = null);
 
 /// <summary>Activation result for the catch-all NRPT policy.</summary>
 public sealed record NrptActivationResult(
@@ -65,21 +67,25 @@ public sealed class NrptPolicyManager(
     /// <summary>
     /// Enumerates current NRPT rules via Get-DnsClientNrptRule (JSON).
     ///
-    /// Phase 3E.3B live finding: the raw cmdlet objects are CIM instances;
-    /// ConvertTo-Json serializes them with a huge CimClass schema block
-    /// whose FIRST "Namespace"/"DisplayName" occurrences are schema
-    /// metadata (null values), and the actual Namespace/NameServers are
-    /// ARRAYS. The project rule parser therefore normalizes the projection
-    /// first (Select-Object Namespace, NameServers, DisplayName) so the
-    /// JSON carries exactly the properties we parse, in a stable shape
-    /// across PowerShell 5.1 and 7.
+    /// Phase 3E.3B live findings baked into this method:
+    /// 1. the raw cmdlet objects are CIM instances — ConvertTo-Json wraps
+    ///    them in a CimClass schema block whose FIRST "Name"/"Namespace"/
+    ///    "DisplayName" occurrences are schema metadata, and the actual
+    ///    values are ARRAYS; the projection is therefore normalized with
+    ///    Select-Object first, giving a small stable shape across
+    ///    PowerShell 5.1 (the Service runner) and pwsh 7;
+    /// 2. rule Names are GUIDs WITH braces ({...}) — a naive '{'…'}'
+    ///    string split truncates objects mid-rule, so the output is
+    ///    parsed with System.Text.Json, never string surgery;
+    /// 3. Name/Namespace/NameServers are always JSON arrays (even when a
+    ///    single element); DisplayName is a string or null.
     /// </summary>
     public async Task<IReadOnlyList<NrptRuleInfo>> GetRulesAsync(
         CancellationToken cancellationToken = default)
     {
         string output = await _commandRunner.RunAsync(
             "Get-DnsClientNrptRule | " +
-            "Select-Object Namespace, NameServers, DisplayName | " +
+            "Select-Object Name, Namespace, NameServers, DisplayName | " +
             "ConvertTo-Json -Depth 4 -Compress",
             cancellationToken);
 
@@ -90,69 +96,78 @@ public sealed class NrptPolicyManager(
             return [];
         }
 
-        List<NrptRuleInfo> rules = [];
-
-        if (output.TrimStart().StartsWith('{'))
+        try
         {
-            // Single rule serialized as an object.
-            NrptRuleInfo? rule = ParseRule(output);
-            if (rule is not null)
+            using JsonDocument document = JsonDocument.Parse(output);
+            JsonElement root = document.RootElement;
+
+            List<NrptRuleInfo> rules = [];
+
+            if (root.ValueKind == JsonValueKind.Array)
             {
-                rules.Add(rule);
+                foreach (JsonElement element in root.EnumerateArray())
+                {
+                    NrptRuleInfo? rule = ParseRuleElement(element);
+
+                    if (rule is not null)
+                    {
+                        rules.Add(rule);
+                    }
+                }
             }
+            else if (root.ValueKind == JsonValueKind.Object)
+            {
+                NrptRuleInfo? rule = ParseRuleElement(root);
+
+                if (rule is not null)
+                {
+                    rules.Add(rule);
+                }
+            }
+
             return rules;
         }
-
-        return ParseRules(output);
+        catch (JsonException)
+        {
+            // Unparseable output must never break activation/deactivation;
+            // callers treat an empty list as "no rules" and verify their
+            // mutations accordingly.
+            return [];
+        }
     }
 
-    private static List<NrptRuleInfo> ParseRules(string json)
+    private static NrptRuleInfo? ParseRuleElement(JsonElement element)
     {
-        List<NrptRuleInfo> rules = [];
-
-        // Lightweight split on rule objects: ConvertTo-Json array elements.
-        int index = 0;
-
-        while (true)
+        if (element.ValueKind != JsonValueKind.Object)
         {
-            int start = json.IndexOf('{', index);
-
-            if (start < 0)
-            {
-                break;
-            }
-
-            int end = json.IndexOf('}', start);
-
-            if (end < 0)
-            {
-                break;
-            }
-
-            string chunk = json[start..(end + 1)];
-            NrptRuleInfo? rule = ParseRule(chunk);
-
-            if (rule is not null)
-            {
-                rules.Add(rule);
-            }
-
-            index = end + 1;
+            return null;
         }
 
-        return rules;
-    }
+        string? name = GetStringArrayFirst(element, "Name");
+        string ns = GetStringArrayFirst(element, "Namespace") ?? "";
 
-    private static NrptRuleInfo? ParseRule(string json)
-    {
-        // With the Select-Object normalization the shape is stable:
-        //   {"Namespace":["."],"NameServers":["127.0.0.1","172.19.0.2"],
-        //    "DisplayName":"PathVeer Domain Intelligence (managed)"}
-        // Namespace/NameServers are string[] (always JSON arrays even for
-        // a single element); DisplayName is a string or null.
-        string ns = ExtractFirstValue(json, "Namespace");
-        string? displayName = ExtractOptionalString(json, "DisplayName");
-        List<string> servers = ExtractNameServers(json);
+        string? displayName = null;
+
+        if (element.TryGetProperty("DisplayName", out JsonElement display)
+            && display.ValueKind == JsonValueKind.String)
+        {
+            displayName = display.GetString();
+        }
+
+        List<string> servers = GetStringArray(element, "NameServers");
+
+        // Legacy shape: NameServers serialized as one plain string.
+        if (servers.Count == 0
+            && element.TryGetProperty("NameServers", out JsonElement serversElement)
+            && serversElement.ValueKind == JsonValueKind.String)
+        {
+            servers = serversElement
+                .GetString()!
+                .Split([' ', ','], StringSplitOptions.RemoveEmptyEntries)
+                .Select(server => server.Trim().Trim('"', '[', ']'))
+                .Where(server => server.Length > 0 && server != "null")
+                .ToList();
+        }
 
         if (string.IsNullOrEmpty(ns))
         {
@@ -160,187 +175,65 @@ public sealed class NrptPolicyManager(
         }
 
         return new NrptRuleInfo(
-            Namespace: ns.Trim('"'),
+            Namespace: ns,
             NameServers: servers,
             DisplayName: displayName,
-            Enabled: true);
+            Enabled: true,
+            Name: name);
     }
 
-    /// <summary>
-    /// Extracts the FIRST string element of a JSON-array property value
-    /// (falls back to the plain string form for older shapes).
-    /// </summary>
-    private static string ExtractFirstValue(string json, string property)
+    private static string? GetStringArrayFirst(
+        JsonElement element,
+        string property)
     {
-        const string propertyKey = "\"";
-        string needle = propertyKey + property + "\"";
-
-        int nameIndex = json.IndexOf(
-            needle,
-            StringComparison.OrdinalIgnoreCase);
-
-        if (nameIndex < 0)
+        if (!element.TryGetProperty(property, out JsonElement value))
         {
-            return "";
+            return null;
         }
 
-        int colon = json.IndexOf(':', nameIndex + needle.Length);
-
-        if (colon < 0)
+        if (value.ValueKind == JsonValueKind.Array)
         {
-            return "";
-        }
-
-        // Array form: ["value", ...] (or ["value"]).
-        int openBracket = json.IndexOf('[', colon);
-        int openQuote = json.IndexOf('"', colon);
-
-        if (openBracket >= 0 && (openQuote < 0 || openBracket < openQuote))
-        {
-            int firstElementStart = json.IndexOf('"', openBracket);
-            int closeBracket = json.IndexOf(']', openBracket);
-
-            if (firstElementStart >= 0
-                && (closeBracket < 0 || firstElementStart < closeBracket))
+            foreach (JsonElement item in value.EnumerateArray())
             {
-                int elementEnd = json.IndexOf('"', firstElementStart + 1);
-
-                if (elementEnd > firstElementStart)
+                if (item.ValueKind == JsonValueKind.String)
                 {
-                    return json[(firstElementStart + 1)..elementEnd];
+                    return item.GetString();
                 }
             }
 
-            return "";
+            return null;
         }
 
-        return ExtractString(json, property);
+        if (value.ValueKind == JsonValueKind.String)
+        {
+            return value.GetString();
+        }
+
+        return null;
     }
 
-    /// <summary>
-    /// Extracts the nameserver list from a Get-DnsClientNrptRule JSON
-    /// property. ConvertTo-Json serializes the string[] either as a JSON
-    /// array (multi-element or single-element) or — for older shapes —
-    /// as a space/comma-separated string. Both forms are handled; a JSON
-    /// array yields every element (the first-quote/second-quote string
-    /// form would truncate multi-element lists to the first server).
-    /// </summary>
-    private static List<string> ExtractNameServers(string json)
+    private static List<string> GetStringArray(
+        JsonElement element,
+        string property)
     {
-        const string property = "\"NameServers\"";
-
-        int nameIndex = json.IndexOf(
-            property,
-            StringComparison.OrdinalIgnoreCase);
-
-        if (nameIndex < 0)
+        if (!element.TryGetProperty(property, out JsonElement value)
+            || value.ValueKind != JsonValueKind.Array)
         {
             return [];
         }
 
-        int colon = json.IndexOf(':', nameIndex + property.Length);
+        List<string> items = [];
 
-        if (colon < 0)
+        foreach (JsonElement item in value.EnumerateArray())
         {
-            return [];
-        }
-
-        int openBracket = json.IndexOf('[', colon);
-        int openQuote = json.IndexOf('"', colon);
-
-        if (openBracket >= 0 && (openQuote < 0 || openBracket < openQuote))
-        {
-            // JSON array form: collect every quoted element until ']'.
-            List<string> elements = [];
-            int cursor = openBracket + 1;
-
-            while (cursor < json.Length)
+            if (item.ValueKind == JsonValueKind.String
+                && !string.IsNullOrEmpty(item.GetString()))
             {
-                int closeBracket = json.IndexOf(']', cursor);
-
-                int start = json.IndexOf('"', cursor);
-
-                if (start < 0 || (closeBracket >= 0 && closeBracket < start))
-                {
-                    break;
-                }
-
-                int end = json.IndexOf('"', start + 1);
-
-                if (end < 0)
-                {
-                    break;
-                }
-
-                string element = json[(start + 1)..end];
-
-                if (element.Length > 0)
-                {
-                    elements.Add(element);
-                }
-
-                cursor = end + 1;
-            }
-
-            return elements;
-        }
-
-        // Plain string form (space- and/or comma-separated).
-        string value = openQuote >= 0
-            ? ExtractString(json, "NameServers")
-            : string.Empty;
-
-        if (string.IsNullOrEmpty(value) || value == "null")
-        {
-            return [];
-        }
-
-        List<string> servers = [];
-
-        foreach (string server in value.Split(
-            [' ', ','],
-            StringSplitOptions.RemoveEmptyEntries))
-        {
-            string trimmed = server.Trim().Trim('"', '[', ']');
-
-            if (trimmed.Length > 0 && trimmed != "null")
-            {
-                servers.Add(trimmed);
+                items.Add(item.GetString()!);
             }
         }
 
-        return servers;
-    }
-
-    private static string ExtractString(string json, string property)
-    {
-        int nameIndex = json.IndexOf(
-            '"' + property + '"',
-            StringComparison.OrdinalIgnoreCase);
-
-        if (nameIndex < 0)
-        {
-            return "";
-        }
-
-        int colon = json.IndexOf(':', nameIndex);
-        int valueStart = json.IndexOf('"', colon);
-
-        if (valueStart < 0)
-        {
-            return "";
-        }
-
-        int valueEnd = json.IndexOf('"', valueStart + 1);
-
-        return valueEnd < 0 ? "" : json[(valueStart + 1)..valueEnd];
-    }
-
-    private static string? ExtractOptionalString(string json, string property)
-    {
-        string value = ExtractString(json, property);
-
-        return string.IsNullOrEmpty(value) ? null : value;
+        return items;
     }
 
     /// <summary>
@@ -449,6 +342,11 @@ public sealed class NrptPolicyManager(
     /// <summary>
     /// Removes ONLY PathVeer-owned rules. Idempotent (zero owned rules is
     /// success).
+    ///
+    /// Phase 3E.3B live finding: on current Windows builds
+    /// (Remove-DnsClientNrptRule has NO -Namespace parameter — the rule
+    /// identity is its Name GUID), so removal is by -Name with a
+    /// -Namespace fallback for older builds.
     /// </summary>
     public async Task<NrptDeactivationResult> DeactivateAsync(
         CancellationToken cancellationToken = default)
@@ -461,11 +359,7 @@ public sealed class NrptPolicyManager(
 
         foreach (NrptRuleInfo rule in owned)
         {
-            string escaped = rule.Namespace.Replace('\'', ' ');
-
-            await _commandRunner.RunAsync(
-                $"Remove-DnsClientNrptRule -Namespace '{escaped}' -Force",
-                cancellationToken);
+            await RemoveOwnedRuleAsync(rule, cancellationToken);
             removed++;
         }
 
@@ -487,6 +381,30 @@ public sealed class NrptPolicyManager(
             Success: true,
             RemovedRules: removed,
             FailureReason: null);
+    }
+
+    private async Task RemoveOwnedRuleAsync(
+        NrptRuleInfo rule,
+        CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrWhiteSpace(rule.Name))
+        {
+            string name = rule.Name.Replace('\'', ' ');
+
+            await _commandRunner.RunAsync(
+                $"Remove-DnsClientNrptRule -Name '{name}' -Force",
+                cancellationToken);
+
+            return;
+        }
+
+        // Legacy fallback (builds where -Name is unavailable in Get
+        // output): remove by namespace.
+        string escaped = rule.Namespace.Replace('\'', ' ');
+
+        await _commandRunner.RunAsync(
+            $"Remove-DnsClientNrptRule -Namespace '{escaped}' -Force",
+            cancellationToken);
     }
 
     /// <summary>Rules carrying the PathVeer ownership marker.</summary>

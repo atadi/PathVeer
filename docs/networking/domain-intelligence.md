@@ -155,13 +155,16 @@ If Windows DNS appears routed through a dead PathVeer resolver (rule
 present, service gone), run as administrator:
 
 ```powershell
-Get-DnsClientNrptRule | Where-Object DisplayName -eq 'PathVeer Domain Intelligence (managed)' |
-    Remove-DnsClientNrptRule -Namespace '.' -Force
+# Current Windows builds identify NRPT rules by Name (GUID):
+Get-DnsClientNrptRule |
+    Where-Object DisplayName -eq 'PathVeer Domain Intelligence (managed)' |
+    ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }
 ```
 
 Only rules carrying the PathVeer marker match; unrelated NRPT policy is
-unaffected. Normally the recovery pass (layer 2) performs this
-automatically at the next service start.
+unaffected. The independent recovery task and the startup recovery pass
+perform the same marker-filtered removal automatically (see
+`docs/networking/domain-intelligence-recovery.md`).
 
 ## Upstream selection and response handling
 

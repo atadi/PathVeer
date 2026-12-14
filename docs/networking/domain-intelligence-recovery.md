@@ -94,9 +94,19 @@ single-instance)
 ### Emergency manual recovery (works even with no task, no service)
 
 ```powershell
+# Current Windows builds identify NRPT rules by Name (GUID) —
+# Remove-DnsClientNrptRule has no -Namespace parameter there.
 Get-DnsClientNrptRule |
     Where-Object DisplayName -eq 'PathVeer Domain Intelligence (managed)' |
-    Remove-DnsClientNrptRule -Namespace '.' -Force
+    ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }
+```
+
+On older Windows builds where `Remove-DnsClientNrptRule -Namespace`
+exists, `-Namespace '.' -Force` works equally. The scripted variant
+handles both automatically:
+
+```powershell
+.\deployment\domain-intelligence\Invoke-PathVeerDnsRecovery.ps1 -Force
 ```
 
 or the forced scripted variant:

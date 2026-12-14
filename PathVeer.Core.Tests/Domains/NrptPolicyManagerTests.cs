@@ -45,6 +45,7 @@ public sealed class NrptPolicyManagerTests
             {
                 // Parse Namespace/NameServers/DisplayName from the command.
                 _rules.Add(new NrptRuleObject(
+                    Guid.NewGuid().ToString("B").ToUpperInvariant(),
                     Extract(command, "Namespace"),
                     ExtractNameServersArgument(command),
                     Extract(command, "DisplayName")));
@@ -52,8 +53,16 @@ public sealed class NrptPolicyManagerTests
 
             if (command.Contains("Remove-DnsClientNrptRule"))
             {
-                string ns = Extract(command, "Namespace");
-                _rules.RemoveAll(r => r.Namespace == ns);
+                if (command.Contains("-Name '"))
+                {
+                    string name = Extract(command, "Name");
+                    _rules.RemoveAll(r => r.Name == name);
+                }
+                else
+                {
+                    string ns = Extract(command, "Namespace");
+                    _rules.RemoveAll(r => r.Namespace == ns);
+                }
             }
 
             return Task.FromResult(string.Empty);
@@ -120,9 +129,9 @@ public sealed class NrptPolicyManagerTests
             }
 
             // Mirrors the REAL Get-DnsClientNrptRule output AFTER the
-            // Select-Object normalization: Namespace/NameServers are
-            // ALWAYS JSON string arrays (even single-element), DisplayName
-            // a string or null.
+            // Select-Object normalization: Name/Namespace/NameServers are
+            // ALWAYS JSON string arrays (even single-element),
+            // DisplayName a string or null.
             string[] objects = [.. _rules.Select(r =>
             {
                 string[] servers = r.NameServers.Split(
@@ -132,12 +141,13 @@ public sealed class NrptPolicyManagerTests
                 string serversJson = string.Join(",", servers
                     .Select(server => $"\"{server}\""));
 
+                string nameJson = $"[\"{r.Name}\"]";
                 string namespaceJson = $"[\"{r.Namespace}\"]";
                 string displayJson = r.DisplayName is null
                     ? "null"
                     : $"\"{r.DisplayName}\"";
 
-                return $$"""{"Namespace":{{namespaceJson}},"NameServers":[{{serversJson}}],"DisplayName":{{displayJson}}}""";
+                return $$"""{"Name":{{nameJson}},"Namespace":{{namespaceJson}},"NameServers":[{{serversJson}}],"DisplayName":{{displayJson}}}""";
             })];
 
             return "[" + string.Join(",", objects) + "]";
@@ -145,6 +155,7 @@ public sealed class NrptPolicyManagerTests
     }
 
     private sealed record NrptRuleObject(
+        string Name,
         string Namespace,
         string NameServers,
         string DisplayName);
@@ -178,6 +189,7 @@ public sealed class NrptPolicyManagerTests
     {
         FakeNrptCommandRunner runner = new(
             new NrptRuleObject(
+                "{308B098E-FCEC-40CA-BEFC-3C4EA14EE836}",
                 ".",
                 "127.0.0.1 192.168.100.1",
                 Marker));
@@ -264,6 +276,7 @@ public sealed class NrptPolicyManagerTests
     {
         FakeNrptCommandRunner runner = new(
             new NrptRuleObject(
+                "{AAAAAAAA-0000-0000-0000-000000000000}",
                 ".",
                 "10.0.0.53",
                 "Corporate VPN DNS"));
@@ -284,12 +297,14 @@ public sealed class NrptPolicyManagerTests
     }
 
     [Fact]
-    public async Task DeactivateAsync_RemovesOnlyOwnedRules()
+    public async Task DeactivateAsync_RemovesByRuleName()
     {
+        // Current Windows builds: Remove-DnsClientNrptRule has NO
+        // -Namespace parameter — removal must target the rule's Name.
         FakeNrptCommandRunner runner = new(
-            new NrptRuleObject(".", "127.0.0.1", Marker),
-            new NrptRuleObject("corp.example", "10.0.0.53", "Corporate VPN DNS"),
-            new NrptRuleObject("vpn.internal", "10.0.0.54", "Corporate VPN DNS"));
+            new NrptRuleObject("{AAAA1111-0000-0000-0000-000000000000}", ".", "127.0.0.1", Marker),
+            new NrptRuleObject("{BBBB2222-0000-0000-0000-000000000000}", "corp.example", "10.0.0.53", "Corporate VPN DNS"),
+            new NrptRuleObject("{CCCC3333-0000-0000-0000-000000000000}", "vpn.internal", "10.0.0.54", "Corporate VPN DNS"));
 
         NrptPolicyManager manager = new(Options(), runner);
 
@@ -299,8 +314,7 @@ public sealed class NrptPolicyManagerTests
         Assert.Equal(1, result.RemovedRules);
         Assert.Contains(
             runner.ExecutedCommands,
-            c => c.Contains("Remove-DnsClientNrptRule")
-                && c.Contains("-Namespace '.'"));
+            c => c.Contains("Remove-DnsClientNrptRule -Name '{AAAA1111-0000-0000-0000-000000000000}'"));
         Assert.DoesNotContain(
             runner.ExecutedCommands,
             c => c.Contains("corp.example"));
@@ -339,6 +353,7 @@ public sealed class NrptPolicyManagerTests
     {
         FakeNrptCommandRunner runner = new(
             new NrptRuleObject(
+                "{308B098E-FCEC-40CA-BEFC-3C4EA14EE836}",
                 ".",
                 "127.0.0.1 192.168.100.1",
                 Marker));
