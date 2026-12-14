@@ -32,8 +32,14 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Embed the PowerShell deployment script as a resource. -->
-    <EmbeddedResource Include="Resources\Install-PathVeer.ps1">
+    <!-- Embed the PowerShell deployment script as a resource. This MUST be
+         the canonical tools\Install-PathVeer.ps1: it was previously embedded
+         from a stale copy under Resources\, which shipped an installer
+         WITHOUT the service-config preservation fix (observed live on the
+         operator host in Phase 3E.3B: a devsign.13 -> devsign.14 upgrade
+         silently reset the customized Cloud.BaseUrl). Embedding from tools\
+         keeps a single authoritative copy. -->
+    <EmbeddedResource Include="..\tools\Install-PathVeer.ps1">
       <LogicalName>PathVeer.Setup.Resources.Install-PathVeer.ps1</LogicalName>
     </EmbeddedResource>
     <!-- Product icon: embed so the single-file Setup EXE shows the PathVeer
