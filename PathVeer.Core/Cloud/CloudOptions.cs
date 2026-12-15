@@ -45,9 +45,27 @@ public sealed class CloudOptions
     public double HeartbeatJitterMaxFactor { get; set; } = 1.5;
 
     /// <summary>
-    /// Maximum consecutive heartbeat failures before the loop goes quiet and
-    /// stops trying (transient-outage backoff). A successful heartbeat resets
-    /// the counter. An auth failure (401) is terminal and bypasses this.
+    /// Upper bound for the jittered retry interval during prolonged
+    /// transient outages (exponential backoff, capped). Default 15 minutes.
+    /// Heartbeat attempts continue INDEFINITELY at this bounded cadence;
+    /// this cap must never turn into a stop condition.
+    /// </summary>
+    public TimeSpan HeartbeatMaxBackoff { get; set; } =
+        TimeSpan.FromMinutes(15);
+
+    /// <summary>
+    /// Upper bound applied to a server-provided Retry-After interval
+    /// (HTTP 429). Server hint is validated and clamped to this value.
+    /// Default 15 minutes.
+    /// </summary>
+    public TimeSpan MaxRetryAfter { get; set; } =
+        TimeSpan.FromMinutes(15);
+
+    /// <summary>
+    /// Failure-count threshold at which backoff reaches its cap. The
+    /// persisted counter influences health status and retry cadence ONLY —
+    /// it must NEVER permanently suppress heartbeat attempts. A successful
+    /// heartbeat resets the counter. Default 10.
     /// </summary>
     public int MaxConsecutiveHeartbeatFailures { get; set; } = 10;
 
@@ -75,6 +93,21 @@ public sealed class CloudOptions
             throw new ArgumentOutOfRangeException(
                 nameof(MaxConsecutiveHeartbeatFailures),
                 "MaxConsecutiveHeartbeatFailures must be non-negative.");
+        }
+
+        if (HeartbeatMaxBackoff <= TimeSpan.Zero
+            || HeartbeatMaxBackoff < HeartbeatInterval)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(HeartbeatMaxBackoff),
+                "HeartbeatMaxBackoff must be positive and at least HeartbeatInterval.");
+        }
+
+        if (MaxRetryAfter <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MaxRetryAfter),
+                "MaxRetryAfter must be greater than zero.");
         }
 
         if (HeartbeatJitterMinFactor <= 0 ||

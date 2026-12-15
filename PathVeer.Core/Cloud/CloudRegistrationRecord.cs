@@ -44,8 +44,9 @@ public sealed class CloudRegistrationRecord
     public DateTimeOffset? LastHeartbeatUtc { get; set; }
 
     /// <summary>
-    /// Counts consecutive heartbeat failures. Used to back off and to avoid
-    /// hammering Cloud with a known-invalid credential.
+    /// Counts consecutive heartbeat failures. Used ONLY for health status
+    /// and bounded retry cadence; it never suppresses heartbeat attempts.
+    /// Saturated at int.MaxValue by RecordHeartbeatFailureAsync.
     /// </summary>
     public int ConsecutiveHeartbeatFailures { get; set; }
 

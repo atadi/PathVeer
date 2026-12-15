@@ -167,7 +167,13 @@ passed.
 
 ```text
 installer certification phase CLOSED
+Phase 4A: Cloud heartbeat automatic recovery (implementation complete)
+Automatic Domain Intelligence: EXPERIMENTAL, disabled by default,
+pending live certification (separated from the main release roadmap)
 ```
+
+Cloud heartbeat recovery: `docs/networking/cloud-heartbeat-recovery.md`.
+Domain Intelligence status: `docs/networking/domain-intelligence.md`.
 
 ---
 

@@ -211,9 +211,12 @@ public sealed class PathVeerCloudClient
     }
 
     /// <summary>
-    /// Sends a heartbeat. On a 401 with the certified revoked message, throws
-    /// <see cref="CloudCredentialRevokedException"/> so the caller can stop
-    /// using the credential. Any other failure throws
+    /// Sends a heartbeat. On a 401 with the CERTIFIED Cloud device-error
+    /// messages, throws <see cref="CloudHeartbeatAuthFailedException"/> so
+    /// the caller can stop using the credential. A 401 whose body does not
+    /// match the certified contract is marked Ambiguous (recoverable: e.g.
+    /// an intermediary proxy/WAF response). Any other failure — transport,
+    /// timeout, 429, 5xx, malformed response — throws
     /// <see cref="CloudHeartbeatException"/> (transient; safe to retry).
     /// </summary>
     public async Task<HeartbeatResponse> HeartbeatAsync(
@@ -257,13 +260,23 @@ public sealed class PathVeerCloudClient
                 httpRequest,
                 cancellationToken);
         }
+        catch (TaskCanceledException) when
+            (cancellationToken.IsCancellationRequested)
+        {
+            // Real shutdown/cancellation must propagate (graceful stop).
+            throw;
+        }
         catch (TaskCanceledException)
         {
+            // Includes HttpClient timeout. Recoverable transport failure.
             throw new CloudHeartbeatException(
                 "The heartbeat request to PathVeer Cloud timed out.");
         }
         catch (HttpRequestException ex)
         {
+            // DNS resolution, TCP/TLS transport, proxy (HTTP/SOCKS5)
+            // unavailability and temporary Internet outages all surface
+            // here. Recoverable — never a credential rejection.
             throw new CloudHeartbeatException(
                 $"Could not reach PathVeer Cloud: {ex.Message}");
         }
@@ -278,22 +291,46 @@ public sealed class PathVeerCloudClient
                 "revoked",
                 StringComparison.OrdinalIgnoreCase);
 
-            // ANY 401 means the credential is not accepted. We never retry with
-            // the same credential (no storm), and we surface whether Cloud
-            // reported an explicit revocation so the caller can mark local
-            // state appropriately.
+            // The certified PathVeer.Cloud device contract
+            // (lib/devices/service.ts + heartbeat route) emits 401 ONLY
+            // for these DeviceError messages. Anything else (proxy/WAF
+            // 401, HTML, empty body) is ambiguous and must NOT be treated
+            // as a terminal credential failure.
+            bool certifiedContract =
+                body.Contains("Device credential has been revoked.",
+                    StringComparison.OrdinalIgnoreCase)
+                || body.Contains("Unknown device credential.",
+                    StringComparison.OrdinalIgnoreCase)
+                || body.Contains("Device is not active.",
+                    StringComparison.OrdinalIgnoreCase)
+                || body.Contains("Missing device authorization.",
+                    StringComparison.OrdinalIgnoreCase);
+
             throw new CloudHeartbeatAuthFailedException(
                 revoked
                     ? "Device credential has been revoked."
                     : "Heartbeat rejected with 401 (credential not accepted).",
-                revoked);
+                revoked,
+                ambiguous: !certifiedContract);
+        }
+
+        if (response.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            // 429 is recoverable. Honor a bounded, validated Retry-After.
+            throw new CloudHeartbeatException(
+                "Heartbeat rate limited (429).",
+                HttpStatusCode.TooManyRequests,
+                ParseRetryAfter(response));
         }
 
         if (!response.IsSuccessStatusCode)
         {
+            // Includes 5xx, 3xx (redirects disabled), 400 and 403: all
+            // recoverable/ambiguous, NEVER interpreted as revocation.
             throw new CloudHeartbeatException(
                 $"Heartbeat failed with status " +
-                $"{(int)response.StatusCode}.");
+                $"{(int)response.StatusCode}.",
+                response.StatusCode);
         }
 
         HeartbeatResponse? result;
@@ -319,6 +356,44 @@ public sealed class PathVeerCloudClient
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Parses a bounded Retry-After hint (delta-seconds or HTTP-date).
+    /// Negative, unparseable or absurd values yield null so the caller
+    /// falls back to normal bounded backoff. Hard cap: 24 hours; the
+    /// heartbeat service clamps further to its configured MaxRetryAfter.
+    /// </summary>
+    private static TimeSpan? ParseRetryAfter(HttpResponseMessage response)
+    {
+        var header = response.Headers.RetryAfter;
+        if (header is null)
+        {
+            return null;
+        }
+
+        TimeSpan candidate;
+        if (header.Delta is { } delta)
+        {
+            candidate = delta;
+        }
+        else if (header.Date is { } date)
+        {
+            candidate = date - DateTimeOffset.UtcNow;
+        }
+        else
+        {
+            return null;
+        }
+
+        if (candidate <= TimeSpan.Zero)
+        {
+            return TimeSpan.Zero;
+        }
+
+        return candidate > TimeSpan.FromHours(24)
+            ? TimeSpan.FromHours(24)
+            : candidate;
     }
 
     private static async Task<string> SafeReadBodyAsync(
@@ -360,28 +435,44 @@ public sealed class CloudEnrollmentException : Exception
 }
 
 /// <summary>
-/// Thrown when a heartbeat receives a 401 for the device credential. The
-/// caller must stop using the credential. <see cref="Revoked"/> distinguishes
-/// an explicit Cloud revocation from other auth failures.
+/// Thrown when a heartbeat receives a 401 for the device credential.
+/// <see cref="Revoked"/> marks an explicit Cloud revocation;
+/// <see cref="Ambiguous"/> marks a 401 that does NOT match the certified
+/// Cloud device-error contract (e.g. an intermediary proxy/WAF) and must
+/// be treated as recoverable rather than as a terminal credential failure.
 /// </summary>
 public sealed class CloudHeartbeatAuthFailedException : Exception
 {
     public bool Revoked { get; }
+    public bool Ambiguous { get; }
 
     public CloudHeartbeatAuthFailedException(
         string message,
-        bool revoked)
+        bool revoked,
+        bool ambiguous = false)
         : base(message)
     {
         Revoked = revoked;
+        Ambiguous = ambiguous;
     }
 }
 
-/// <summary>Thrown on any heartbeat failure (transient unless revoked).</summary>
+/// <summary>
+/// Thrown on any recoverable heartbeat failure. Carries the HTTP status
+/// (when available) and a bounded, validated Retry-After hint (429).
+/// </summary>
 public sealed class CloudHeartbeatException : Exception
 {
-    public CloudHeartbeatException(string message)
+    public HttpStatusCode? StatusCode { get; }
+    public TimeSpan? RetryAfter { get; }
+
+    public CloudHeartbeatException(
+        string message,
+        HttpStatusCode? statusCode = null,
+        TimeSpan? retryAfter = null)
         : base(message)
     {
+        StatusCode = statusCode;
+        RetryAfter = retryAfter;
     }
 }

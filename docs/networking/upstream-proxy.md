@@ -21,7 +21,10 @@ routing behavior in any way.
 | App update manifest + package retrieval | Tray | Tray update HTTP client |
 
 Named-pipe IPC, route reconciliation, and all local functionality do not use
-HTTP and are unaffected by proxy availability.
+HTTP and are unaffected by proxy availability. Temporary proxy
+unavailability is a recoverable heartbeat failure
+(`docs/networking/cloud-heartbeat-recovery.md`); it never causes
+unauthorized direct fallback or device re-enrollment.
 
 ## Proxy modes
 

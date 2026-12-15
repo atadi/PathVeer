@@ -210,7 +210,14 @@ public sealed class CloudRegistrationStore :
     {
         await MutateAsync(record =>
         {
-            record.ConsecutiveHeartbeatFailures++;
+            // Saturate instead of overflowing: an extended outage must
+            // never wrap the counter to a negative value (which would
+            // distort backoff) and must never disable retries.
+            if (record.ConsecutiveHeartbeatFailures < int.MaxValue)
+            {
+                record.ConsecutiveHeartbeatFailures++;
+            }
+
             if (record.State == CloudConnectionState.Connected)
             {
                 record.State = CloudConnectionState.Degraded;
