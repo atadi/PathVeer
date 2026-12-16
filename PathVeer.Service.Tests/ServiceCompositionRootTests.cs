@@ -1,5 +1,7 @@
+using PathVeer.Core.Cloud;
 using PathVeer.Core.Configuration;
 using PathVeer.Core.CustomRoutes;
+using PathVeer.Core.Networking;
 using PathVeer.Core.Persistence;
 using PathVeer.Core.State;
 using PathVeer.Core.Support;
@@ -7,6 +9,7 @@ using PathVeer.Service;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Http;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -53,12 +56,13 @@ public sealed class ServiceCompositionRootTests : IDisposable
         }
     }
 
-    private ServiceProvider BuildProvider()
+    private ServiceProvider BuildProvider(
+        IDictionary<string, string?>? settings = null)
     {
         IConfiguration configuration =
             new ConfigurationBuilder()
                 .AddInMemoryCollection(
-                    new Dictionary<string, string?>())
+                    settings ?? new Dictionary<string, string?>())
                 .Build();
 
         ServiceCollection services = new();
@@ -83,6 +87,71 @@ public sealed class ServiceCompositionRootTests : IDisposable
         using ServiceProvider provider = BuildProvider();
 
         Assert.NotNull(provider);
+    }
+
+    [Fact]
+    public void Cloud_http_client_uses_configured_request_timeout()
+    {
+        // Phase 4E.1: CloudOptions.RequestTimeout must reach the production
+        // Cloud HttpClient, not merely be validated.
+        using ServiceProvider provider = BuildProvider(
+            new Dictionary<string, string?>
+            {
+                ["Cloud:RequestTimeout"] = "00:00:07"
+            });
+
+        HttpClient client = provider
+            .GetRequiredService<IHttpClientFactory>()
+            .CreateClient("pathveer-cloud");
+
+        Assert.Equal(TimeSpan.FromSeconds(7), client.Timeout);
+    }
+
+    [Fact]
+    public void Cloud_http_client_defaults_to_conservative_timeout()
+    {
+        using ServiceProvider provider = BuildProvider();
+
+        HttpClient client = provider
+            .GetRequiredService<IHttpClientFactory>()
+            .CreateClient("pathveer-cloud");
+
+        Assert.Equal(
+            provider.GetRequiredService<CloudOptions>().RequestTimeout,
+            client.Timeout);
+        Assert.Equal(TimeSpan.FromSeconds(20), client.Timeout);
+    }
+
+    [Fact]
+    public void Cloud_http_client_keeps_upstream_proxy_transport()
+    {
+        // The timeout wiring must not replace the canonical proxy handler:
+        // the Cloud client still uses the UpstreamProxy policy, with automatic
+        // redirects disabled so the Bearer credential is never forwarded.
+        using ServiceProvider provider = BuildProvider();
+
+        HttpMessageHandler handler =
+            provider.GetRequiredService<IHttpMessageHandlerFactory>()
+                .CreateHandler("pathveer-cloud");
+
+        // IHttpClientFactory wraps the primary handler (e.g. in lifetime
+        // tracking); unwrap the delegating chain to the transport handler.
+        while (handler is DelegatingHandler { InnerHandler: { } inner })
+        {
+            handler = inner;
+        }
+
+        bool allowAutoRedirect = handler switch
+        {
+            HttpClientHandler h => h.AllowAutoRedirect,
+            SocketsHttpHandler s => s.AllowAutoRedirect,
+            _ => throw new InvalidOperationException(
+                $"Unexpected Cloud handler type: {handler.GetType().Name}")
+        };
+
+        Assert.False(allowAutoRedirect);
+        Assert.NotNull(
+            provider.GetRequiredService<UpstreamProxyTransportPolicy>());
     }
 
     [Fact]

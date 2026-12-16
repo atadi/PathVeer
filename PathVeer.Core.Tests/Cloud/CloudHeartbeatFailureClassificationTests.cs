@@ -53,6 +53,26 @@ public sealed class CloudHeartbeatFailureClassificationTests
     }
 
     [Fact]
+    public async Task ConfiguredHttpClientTimeout_IsEnforced()
+    {
+        // The production client receives an HttpClient whose Timeout is set
+        // from CloudOptions.RequestTimeout (ServiceCompositionRoot). A request
+        // exceeding that timeout must surface as a recoverable heartbeat
+        // failure, not hang or be misclassified as credential rejection.
+        using HttpClient http = new(new SlowHandler())
+        {
+            Timeout = TimeSpan.FromMilliseconds(100)
+        };
+        PathVeerCloudClient client = new(BaseUrl, http);
+
+        CloudHeartbeatException ex =
+            await Assert.ThrowsAsync<CloudHeartbeatException>(
+                () => client.HeartbeatAsync("cred", "1.0.0"));
+
+        Assert.Null(ex.StatusCode);
+    }
+
+    [Fact]
     public async Task Cancellation_PropagatesForGracefulShutdown()
     {
         StubHttpMessageHandler stub = new(_ =>
@@ -115,6 +135,50 @@ public sealed class CloudHeartbeatFailureClassificationTests
                 StubHttpMessageHandler.Json(HttpStatusCode.TooManyRequests, "{}");
             response.Headers.RetryAfter =
                 new RetryConditionHeaderValue(TimeSpan.FromSeconds(-5));
+            return response;
+        });
+        PathVeerCloudClient client = CreateClient(stub);
+
+        CloudHeartbeatException ex =
+            await Assert.ThrowsAsync<CloudHeartbeatException>(
+                () => client.HeartbeatAsync("cred", "1.0.0"));
+
+        Assert.Equal(TimeSpan.Zero, ex.RetryAfter);
+    }
+
+    [Fact]
+    public async Task Http429_ZeroRetryAfterStaysZero()
+    {
+        // Parser contract: a non-positive hint is reported as zero. The
+        // heartbeat service treats zero as "no instruction" and falls back
+        // to its bounded exponential backoff (see service recovery tests).
+        StubHttpMessageHandler stub = new(_ =>
+        {
+            HttpResponseMessage response =
+                StubHttpMessageHandler.Json(HttpStatusCode.TooManyRequests, "{}");
+            response.Headers.RetryAfter =
+                new RetryConditionHeaderValue(TimeSpan.Zero);
+            return response;
+        });
+        PathVeerCloudClient client = CreateClient(stub);
+
+        CloudHeartbeatException ex =
+            await Assert.ThrowsAsync<CloudHeartbeatException>(
+                () => client.HeartbeatAsync("cred", "1.0.0"));
+
+        Assert.Equal(TimeSpan.Zero, ex.RetryAfter);
+    }
+
+    [Fact]
+    public async Task Http429_ExpiredHttpDateBecomesZero()
+    {
+        StubHttpMessageHandler stub = new(_ =>
+        {
+            HttpResponseMessage response =
+                StubHttpMessageHandler.Json(HttpStatusCode.TooManyRequests, "{}");
+            response.Headers.RetryAfter =
+                new RetryConditionHeaderValue(
+                    DateTimeOffset.UtcNow.AddHours(-1));
             return response;
         });
         PathVeerCloudClient client = CreateClient(stub);
@@ -207,5 +271,17 @@ public sealed class CloudHeartbeatFailureClassificationTests
                 () => client.HeartbeatAsync("cred", "1.0.0"));
 
         Assert.Equal(HttpStatusCode.Redirect, ex.StatusCode);
+    }
+
+    /// <summary>Never answers before the client timeout fires.</summary>
+    private sealed class SlowHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
     }
 }

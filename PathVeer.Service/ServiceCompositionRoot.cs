@@ -651,6 +651,17 @@ public static class ServiceCompositionRoot
         });
 
         services.AddHttpClient("pathveer-cloud")
+            // Apply the configured per-request timeout to the production
+            // Cloud transport. Without this the validated
+            // CloudOptions.RequestTimeout never reached the HttpClient
+            // (Phase 4A/4B finding). This is the only timeout setting on the
+            // named client; the upstream proxy handler is unchanged.
+            .ConfigureHttpClient((serviceProvider, httpClient) =>
+            {
+                CloudOptions cloudOpts =
+                    serviceProvider.GetRequiredService<CloudOptions>();
+                httpClient.Timeout = cloudOpts.RequestTimeout;
+            })
             .ConfigurePrimaryHttpMessageHandler(serviceProvider =>
                 serviceProvider.GetRequiredService<
                     UpstreamProxyTransportPolicy>()

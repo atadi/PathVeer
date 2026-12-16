@@ -122,15 +122,22 @@ public sealed class CloudHeartbeatService : BackgroundService
         {
             _retryAfter = null; // one-shot
 
-            TimeSpan clamped = serverHint < TimeSpan.Zero
-                ? TimeSpan.Zero
-                : serverHint > _options.MaxRetryAfter
+            // A positive server hint is a real waiting instruction and is
+            // honored exactly (bounded by MaxRetryAfter; no extra jitter).
+            //
+            // Zero, negative or already-expired HTTP-date hints carry NO
+            // waiting instruction. Returning zero would busy-loop at network
+            // speed while the server keeps answering 429, so they fall through
+            // to the bounded exponential backoff below instead. Relationship:
+            // a valid hint may be shorter or longer than the client's backoff,
+            // but it is never allowed to exceed MaxRetryAfter (the client's
+            // retry cap) and a useless hint never bypasses the backoff.
+            if (serverHint > TimeSpan.Zero)
+            {
+                return serverHint > _options.MaxRetryAfter
                     ? _options.MaxRetryAfter
                     : serverHint;
-
-            // Server instruction is honored exactly (already bounded and
-            // validated by the client); no extra jitter on an explicit hint.
-            return clamped;
+            }
         }
 
         // Bounded exponential backoff: interval * 2^min(failures, cap),

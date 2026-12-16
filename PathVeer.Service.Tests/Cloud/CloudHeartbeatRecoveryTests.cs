@@ -573,6 +573,180 @@ public sealed class CloudHeartbeatRecoveryTests
         finally { File.Delete(path); }
     }
 
+    // 10. Phase 4E.1: useless Retry-After hints must never busy-loop.
+    [Theory]
+    [InlineData(0)]      // zero-second
+    [InlineData(-30)]    // negative
+    public async Task Http429_NonPositiveRetryAfterFallsBackToBoundedBackoff(
+        int seconds)
+    {
+        string path = TempFile();
+        try
+        {
+            CloudOptions options = Options(
+                interval: TimeSpan.FromSeconds(1),
+                maxBackoff: TimeSpan.FromSeconds(60),
+                maxRetryAfter: TimeSpan.FromSeconds(5));
+            CloudRegistrationStore store = await EnrolledStore(path);
+            StubHttpMessageHandler stub = new(_ =>
+            {
+                HttpResponseMessage r = StubHttpMessageHandler.Json(
+                    HttpStatusCode.TooManyRequests, "{}");
+                r.Headers.RetryAfter =
+                    new RetryConditionHeaderValue(
+                        TimeSpan.FromSeconds(seconds));
+                return r;
+            });
+            CloudHeartbeatService svc = Service(store, stub, options);
+
+            await svc.BeatOnceAsync(CancellationToken.None);
+
+            // Not zero: a useless hint falls back to the exponential
+            // backoff (>= interval * jitterMin after the incremented
+            // failure count), so retries cannot spin at network speed.
+            TimeSpan delay = svc.NextDelay();
+            Assert.True(delay > TimeSpan.Zero);
+            Assert.InRange(
+                delay.TotalMilliseconds,
+                options.HeartbeatInterval.TotalMilliseconds * 0.5,
+                options.HeartbeatMaxBackoff.TotalMilliseconds);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task Http429_ExpiredHttpDateFallsBackToBoundedBackoff()
+    {
+        string path = TempFile();
+        try
+        {
+            CloudOptions options = Options(
+                interval: TimeSpan.FromSeconds(1),
+                maxBackoff: TimeSpan.FromSeconds(60),
+                maxRetryAfter: TimeSpan.FromSeconds(5));
+            CloudRegistrationStore store = await EnrolledStore(path);
+            StubHttpMessageHandler stub = new(_ =>
+            {
+                HttpResponseMessage r = StubHttpMessageHandler.Json(
+                    HttpStatusCode.TooManyRequests, "{}");
+                r.Headers.RetryAfter =
+                    new RetryConditionHeaderValue(
+                        DateTimeOffset.UtcNow.AddMinutes(-5));
+                return r;
+            });
+            CloudHeartbeatService svc = Service(store, stub, options);
+
+            await svc.BeatOnceAsync(CancellationToken.None);
+
+            TimeSpan delay = svc.NextDelay();
+            Assert.True(delay > TimeSpan.Zero);
+            Assert.InRange(
+                delay.TotalMilliseconds,
+                options.HeartbeatInterval.TotalMilliseconds * 0.5,
+                options.HeartbeatMaxBackoff.TotalMilliseconds);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task Http429_MalformedRetryAfterFallsBackToBoundedBackoff()
+    {
+        string path = TempFile();
+        try
+        {
+            CloudOptions options = Options(
+                interval: TimeSpan.FromSeconds(1),
+                maxBackoff: TimeSpan.FromSeconds(60),
+                maxRetryAfter: TimeSpan.FromSeconds(5));
+            CloudRegistrationStore store = await EnrolledStore(path);
+            StubHttpMessageHandler stub = new(_ =>
+            {
+                HttpResponseMessage r = StubHttpMessageHandler.Json(
+                    HttpStatusCode.TooManyRequests, "{}");
+                r.Headers.TryAddWithoutValidation(
+                    "Retry-After", "not-a-number-or-date");
+                return r;
+            });
+            CloudHeartbeatService svc = Service(store, stub, options);
+
+            await svc.BeatOnceAsync(CancellationToken.None);
+
+            Assert.True(svc.NextDelay() > TimeSpan.Zero);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task SustainedHttp429_BacksOffInsteadOfBusyLooping()
+    {
+        string path = TempFile();
+        try
+        {
+            CloudOptions options = Options(
+                interval: TimeSpan.FromSeconds(1),
+                maxBackoff: TimeSpan.FromSeconds(60),
+                maxRetryAfter: TimeSpan.FromSeconds(5));
+            CloudRegistrationStore store = await EnrolledStore(path);
+            // Sustained 429 with a zero hint on every response.
+            StubHttpMessageHandler stub = new(_ =>
+            {
+                HttpResponseMessage r = StubHttpMessageHandler.Json(
+                    HttpStatusCode.TooManyRequests, "{}");
+                r.Headers.RetryAfter =
+                    new RetryConditionHeaderValue(TimeSpan.Zero);
+                return r;
+            });
+            CloudHeartbeatService svc = Service(store, stub, options);
+
+            TimeSpan last = TimeSpan.Zero;
+            for (int attempt = 0; attempt < 6; attempt++)
+            {
+                await svc.BeatOnceAsync(CancellationToken.None);
+                TimeSpan delay = svc.NextDelay();
+                // Every useless hint still yields a real wait, bounded by
+                // the configured backoff cap (never zero, never unbounded).
+                Assert.True(delay > TimeSpan.Zero);
+                Assert.True(delay <= options.HeartbeatMaxBackoff);
+                last = delay;
+            }
+
+            // After sustained failures the delay has grown well beyond the
+            // first backoff step (exponential growth, not a busy loop).
+            Assert.True(last.TotalMilliseconds >= 8_000);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task Http429_ValidSmallHintIsHonoredExactlyOnce()
+    {
+        string path = TempFile();
+        try
+        {
+            CloudOptions options = Options(
+                interval: TimeSpan.FromSeconds(1),
+                maxBackoff: TimeSpan.FromSeconds(60),
+                maxRetryAfter: TimeSpan.FromSeconds(5));
+            CloudRegistrationStore store = await EnrolledStore(path);
+            StubHttpMessageHandler stub = new(_ =>
+            {
+                HttpResponseMessage r = StubHttpMessageHandler.Json(
+                    HttpStatusCode.TooManyRequests, "{}");
+                r.Headers.RetryAfter =
+                    new RetryConditionHeaderValue(TimeSpan.FromSeconds(2));
+                return r;
+            });
+            CloudHeartbeatService svc = Service(store, stub, options);
+
+            await svc.BeatOnceAsync(CancellationToken.None);
+
+            // Positive hint honored exactly (below the cap), then cleared.
+            Assert.Equal(TimeSpan.FromSeconds(2), svc.NextDelay());
+            Assert.True(svc.NextDelay() > TimeSpan.Zero);
+        }
+        finally { File.Delete(path); }
+    }
+
     private static void InterlockedMax(ref int target, int value)
     {
         int current = Volatile.Read(ref target);

@@ -64,7 +64,9 @@ public sealed class PathVeerCloudClient
         _faultPolicy = faultPolicy ?? FaultInjectionPolicy.Never;
         _httpClient = httpClient;
         _httpClient.BaseAddress = uri;
-        _httpClient.Timeout = httpClient.Timeout;
+        // The request timeout is owned by whoever created the HttpClient:
+        // the production client is configured from CloudOptions.RequestTimeout
+        // in ServiceCompositionRoot, and tests pass an explicit timeout.
 
         _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(
             ProductIdentity.UserAgent);
