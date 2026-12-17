@@ -114,4 +114,65 @@ public sealed record CloudRegistrationView
     /// document is not reported as usable.
     /// </summary>
     public bool HasUsableCredential { get; init; }
+
+    /// <summary>
+    /// True when a usable registration exists but no heartbeat has ever
+    /// succeeded (for example immediately after enrollment). The persisted
+    /// <see cref="State"/> stays <c>Connected</c> for compatibility, but the
+    /// UI must not present this as confirmed connectivity. Derived only; no
+    /// persisted schema change.
+    /// </summary>
+    public bool AwaitingFirstHeartbeat =>
+        State == CloudConnectionState.Connected
+        && LastHeartbeatUtc is null
+        && HasUsableCredential;
+}
+
+/// <summary>
+/// In-memory identity of one persisted registration generation.
+///
+/// Distinguishes a credential replacement even for the same DeviceId (a new
+/// enrollment gets a new protected blob and enrollment timestamp) without
+/// exposing, logging or persisting any credential material: the value is a
+/// one-way digest over already-persisted fields, held only in memory.
+/// </summary>
+public readonly record struct CloudRegistrationGeneration
+{
+    private readonly string? _fingerprint;
+
+    private CloudRegistrationGeneration(string fingerprint)
+    {
+        _fingerprint = fingerprint;
+    }
+
+    /// <summary>
+    /// Returns the generation of an enrolled registration, or null when the
+    /// record holds no credential/identity (unregistered or revoked).
+    /// </summary>
+    public static CloudRegistrationGeneration? From(
+        CloudRegistrationRecord? record)
+    {
+        if (record is null
+            || !record.IsEnrolled
+            || string.IsNullOrEmpty(record.CredentialProtectedBase64))
+        {
+            return null;
+        }
+
+        string material = string.Join(
+            "\n",
+            record.DeviceId,
+            record.OrganizationId,
+            record.EnrolledAtUtc?.UtcTicks.ToString() ?? string.Empty,
+            record.CredentialProtectedBase64);
+
+        byte[] digest = System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(material));
+        return new CloudRegistrationGeneration(
+            Convert.ToHexStringLower(digest));
+    }
+
+    /// <summary>True when <paramref name="record"/> is this generation.</summary>
+    public bool Matches(CloudRegistrationRecord? record) =>
+        this == From(record);
 }

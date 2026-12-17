@@ -155,6 +155,17 @@ public sealed class ServiceCompositionRootTests : IDisposable
     }
 
     [Fact]
+    public void Exactly_one_cloud_heartbeat_worker_is_registered()
+    {
+        // Phase 4E.2A: the lifecycle fix must not introduce a second worker.
+        using ServiceProvider provider = BuildProvider();
+
+        Assert.Single(
+            provider.GetServices<IHostedService>()
+                .OfType<PathVeer.Service.Cloud.CloudHeartbeatService>());
+    }
+
+    [Fact]
     public void Desired_configuration_service_resolves_through_interface()
     {
         using ServiceProvider provider = BuildProvider();

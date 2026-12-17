@@ -17,10 +17,13 @@ namespace PathVeer.Service.Cloud;
 /// - The only telemetry sent is appVersion + protocolVersion. No IPs, routes,
 ///   hostnames, usernames, machine identifiers, or hardware data.
 /// - On a CONFIRMED terminal credential failure (certified Cloud 401
-///   device-error contract) it stops heartbeating and, for explicit
-///   revocation, marks local state Revoked. It never creates a new Cloud
-///   device. An AMBIGUOUS 401 (not matching the certified contract, e.g.
-///   an intermediary proxy/WAF) is treated as recoverable.
+///   device-error contract) it suppresses further requests for THAT
+///   registration generation only and, for explicit revocation, marks local
+///   state Revoked. The hosted worker stays alive: a supported registration
+///   replacement (reset + re-enroll) wakes it automatically without a
+///   Service restart. It never creates a new Cloud device. An AMBIGUOUS 401
+///   (not matching the certified contract, e.g. an intermediary proxy/WAF)
+///   is treated as recoverable.
 /// - Transient failures NEVER permanently suppress attempts: the worker
 ///   retries indefinitely with bounded exponential backoff and jitter
 ///   (cap: HeartbeatMaxBackoff). A 429 Retry-After hint is validated and
@@ -43,7 +46,6 @@ public sealed class CloudHeartbeatService : BackgroundService
     private readonly ILogger<CloudHeartbeatService> _logger;
     private readonly string _appVersion;
 
-    private volatile bool _stopHeartbeating;
     private readonly SemaphoreSlim _heartbeatGate = new(1, 1);
 
     // In-memory mirror of the persisted failure counter (refreshed from the
@@ -52,6 +54,16 @@ public sealed class CloudHeartbeatService : BackgroundService
 
     // One-shot bounded server hint for the next retry (HTTP 429).
     private TimeSpan? _retryAfter;
+
+    // Generation whose credential was terminally rejected. Suppression is
+    // scoped to this exact registration generation: a replacement (new
+    // credential, even for the same DeviceId) has a different generation and
+    // is therefore eligible immediately. Never a process-lifetime latch.
+    private CloudRegistrationGeneration? _suppressedGeneration;
+
+    // Last generation observed by the scheduling loop, used to drop obsolete
+    // Retry-After/backoff state when the registration is replaced.
+    private CloudRegistrationGeneration? _lastGeneration;
 
     public CloudHeartbeatService(
         CloudRegistrationStore store,
@@ -82,33 +94,123 @@ public sealed class CloudHeartbeatService : BackgroundService
 
         // The first heartbeat is sent immediately after startup when the
         // device is enrolled. Subsequent heartbeats use the jittered,
-        // bounded-backoff cadence. Startup is not blocked: BeatOnceAsync
-        // is best-effort and returns quickly for un-enrolled installations.
+        // bounded-backoff cadence, interrupted early by a registration
+        // change. Startup is not blocked: BeatOnceAsync is best-effort and
+        // returns quickly for un-enrolled installations.
+        //
+        // The worker NEVER exits because of a credential outcome: it idles in
+        // a cancellation-aware wait until the registration changes (or the
+        // Service stops). This is what lets a supported reset + re-enroll
+        // resume heartbeats without a restart.
         bool firstBeat = true;
-        while (!stoppingToken.IsCancellationRequested
-               && !_stopHeartbeating)
+        while (!stoppingToken.IsCancellationRequested)
         {
-            if (!firstBeat)
+            // Capture the version BEFORE loading so a replacement that
+            // happens between load and wait cannot be missed.
+            long changeVersion = _store.ChangeVersion;
+
+            CloudRegistrationRecord record;
+            try
             {
+                record = await _store.LoadRegistrationAsync(stoppingToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                // Exception isolation: a persistence problem must not kill the
+                // worker. Retry after a bounded wait or on the next change.
+                _logger.LogWarning(
+                    ex,
+                    "PathVeer Cloud registration could not be read; will retry.");
                 try
                 {
-                    await Task.Delay(
-                        NextDelay(),
-                        stoppingToken);
+                    await _store.WaitForRegistrationChangeAsync(
+                        changeVersion, NextDelay(), stoppingToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                continue;
+            }
+
+            CloudRegistrationGeneration? generation =
+                CloudRegistrationGeneration.From(record);
+
+            if (generation != _lastGeneration)
+            {
+                // Registration replaced (enroll, clear or credential change):
+                // obsolete server hints and backoff must not delay the new
+                // registration.
+                _lastGeneration = generation;
+                _retryAfter = null;
+                _consecutiveFailures = record.ConsecutiveHeartbeatFailures;
+            }
+
+            bool suppressed =
+                generation is { } current
+                && _suppressedGeneration is { } rejected
+                && current == rejected;
+
+            if (!record.IsEnrolled || record.CredentialRevoked || suppressed)
+            {
+                // Idle (unregistered, revoked or terminally rejected). No
+                // polling and no requests: wake only on a registration change
+                // or Service cancellation.
+                try
+                {
+                    await _store.WaitForRegistrationChangeAsync(
+                        changeVersion, stoppingToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                firstBeat = true;
+                continue;
+            }
+
+            if (!firstBeat)
+            {
+                bool changed;
+                try
+                {
+                    changed = await _store.WaitForRegistrationChangeAsync(
+                        changeVersion, NextDelay(), stoppingToken);
                 }
                 catch (OperationCanceledException)
                 {
                     break;
                 }
 
-                if (_stopHeartbeating)
+                if (changed)
                 {
-                    break;
+                    // Re-evaluate immediately with the replacement state.
+                    firstBeat = true;
+                    continue;
                 }
             }
             firstBeat = false;
 
-            await BeatOnceAsync(stoppingToken);
+            try
+            {
+                await BeatOnceAsync(stoppingToken);
+            }
+            catch (OperationCanceledException)
+                when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                // Exception isolation: never let a beat fault end the worker.
+                _logger.LogError(
+                    ex,
+                    "Unexpected error in the PathVeer Cloud heartbeat loop.");
+            }
         }
     }
 
@@ -172,20 +274,20 @@ public sealed class CloudHeartbeatService : BackgroundService
         {
             CloudRegistrationRecord record =
                 await _store.LoadRegistrationAsync(cancellationToken);
-
-            // Refresh from persisted state: a restart with degraded state
-            // must adopt the existing counter for cadence, while remaining
-            // fully eligible for automatic recovery.
-            _consecutiveFailures = Math.Clamp(
-                record.ConsecutiveHeartbeatFailures, 0, int.MaxValue);
+            CloudRegistrationGeneration? generation =
+                CloudRegistrationGeneration.From(record);
 
             if (!record.IsEnrolled || record.CredentialRevoked)
             {
-                // Nothing to heartbeat (not enrolled, or already revoked).
-                if (record.CredentialRevoked)
-                {
-                    _stopHeartbeating = true;
-                }
+                return;
+            }
+
+            // Never send another request with a terminally rejected
+            // registration generation.
+            if (generation is { } current
+                && _suppressedGeneration is { } rejected
+                && current == rejected)
+            {
                 return;
             }
 
@@ -207,16 +309,22 @@ public sealed class CloudHeartbeatService : BackgroundService
                         _appVersion,
                         cancellationToken);
 
-                await _store.RecordHeartbeatSuccessAsync(
-                    DateTimeOffset.UtcNow,
-                    cancellationToken);
+                // Apply the outcome ONLY to the generation the request was
+                // issued for: a replacement that happened in flight must not
+                // be marked successful, failed or revoked by this result.
+                bool applied = generation is { } gen
+                    && await _store.TryRecordHeartbeatSuccessAsync(
+                        DateTimeOffset.UtcNow, gen, cancellationToken);
 
-                _consecutiveFailures = 0;
-                _retryAfter = null;
+                if (applied)
+                {
+                    _consecutiveFailures = 0;
+                    _retryAfter = null;
 
-                _logger.LogDebug(
-                    "PathVeer Cloud heartbeat succeeded. Device={DeviceId}",
-                    response.DeviceId);
+                    _logger.LogDebug(
+                        "PathVeer Cloud heartbeat succeeded. Device={DeviceId}",
+                        response.DeviceId);
+                }
             }
             catch (CloudHeartbeatAuthFailedException ex)
             {
@@ -225,39 +333,39 @@ public sealed class CloudHeartbeatService : BackgroundService
                     // Not the certified Cloud device-error contract (e.g. a
                     // proxy/WAF 401). Recoverable: keep retrying.
                     await RecordTransientFailureAsync(
-                        ex, "ambiguous 401 response", cancellationToken);
+                        ex, "ambiguous 401 response", generation,
+                        cancellationToken);
                 }
                 else if (ex.Revoked)
                 {
-                    await _store.MarkRevokedAsync(cancellationToken);
-                    _stopHeartbeating = true;
+                    if (generation is { } revokedGeneration)
+                    {
+                        await _store.TryMarkRevokedAsync(
+                            revokedGeneration, cancellationToken);
+                        _suppressedGeneration = revokedGeneration;
+                    }
+
                     _logger.LogWarning(
                         "PathVeer Cloud device credential revoked. Local " +
                         "functionality is preserved; re-enrollment is required.");
                 }
                 else
                 {
-                    // Certified terminal credential rejection. Never storm
-                    // the same credential; re-enrollment is required.
-                    _stopHeartbeating = true;
+                    // Certified terminal credential rejection. Suppress only
+                    // this registration generation; the worker stays alive
+                    // and a supported replacement resumes heartbeats.
+                    _suppressedGeneration = generation;
                     _logger.LogWarning(
                         "PathVeer Cloud heartbeat rejected the credential. " +
-                        "Stopping heartbeat for this credential.");
+                        "Stopping heartbeat for this credential; a new " +
+                        "registration will resume it automatically.");
                 }
             }
             catch (CloudHeartbeatException ex)
             {
-                if (ex.RetryAfter is { } hint)
-                {
-                    _retryAfter = hint < TimeSpan.Zero
-                        ? TimeSpan.Zero
-                        : hint > _options.MaxRetryAfter
-                            ? _options.MaxRetryAfter
-                            : hint;
-                }
-
                 await RecordTransientFailureAsync(
-                    ex, "transient Cloud failure", cancellationToken);
+                    ex, "transient Cloud failure", generation,
+                    cancellationToken);
             }
             catch (OperationCanceledException)
             {
@@ -266,7 +374,8 @@ public sealed class CloudHeartbeatService : BackgroundService
             catch (Exception ex)
             {
                 await RecordTransientFailureAsync(
-                    ex, "unexpected heartbeat failure", cancellationToken);
+                    ex, "unexpected heartbeat failure", generation,
+                    cancellationToken);
             }
         }
         finally
@@ -278,12 +387,35 @@ public sealed class CloudHeartbeatService : BackgroundService
     private async Task RecordTransientFailureAsync(
         Exception exception,
         string description,
+        CloudRegistrationGeneration? generation,
         CancellationToken cancellationToken)
     {
-        await _store.RecordHeartbeatFailureAsync(cancellationToken);
+        // Conditional on generation: a stale in-flight failure must not
+        // increment a replacement registration's counter or carry its
+        // Retry-After hint across.
+        bool applied = generation is { } gen
+            && await _store.TryRecordHeartbeatFailureAsync(
+                gen, cancellationToken);
+
+        if (!applied)
+        {
+            return;
+        }
+
         _consecutiveFailures = _consecutiveFailures == int.MaxValue
             ? int.MaxValue
             : _consecutiveFailures + 1;
+
+        // Zero/negative/expired hints carry no instruction; NextDelay falls
+        // back to bounded backoff for them.
+        if (exception is CloudHeartbeatException { RetryAfter: { } hint })
+        {
+            _retryAfter = hint < TimeSpan.Zero
+                ? TimeSpan.Zero
+                : hint > _options.MaxRetryAfter
+                    ? _options.MaxRetryAfter
+                    : hint;
+        }
 
         _logger.LogWarning(
             exception,

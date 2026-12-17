@@ -165,6 +165,10 @@ public sealed class CloudDialog : Form
 
             _statusLabel.Text = view.State switch
             {
+                // Enrolled but no heartbeat has succeeded yet: do not present
+                // this as confirmed connectivity.
+                CloudConnectionState.Connected when view.AwaitingFirstHeartbeat
+                    => "Enrolled — awaiting first heartbeat",
                 CloudConnectionState.Connected => "Connected",
                 CloudConnectionState.Revoked => "Revoked — re-enrollment required",
                 CloudConnectionState.Degraded => "Degraded (cloud unreachable)",

@@ -201,6 +201,41 @@ public sealed class CloudEnrollmentCoordinatorTests
         }
     }
 
+    // 10. A failed enrollment must not signal a registration replacement.
+    [Fact]
+    public async Task EnrollAsync_Failure_DoesNotSignalRegistrationChange()
+    {
+        string path = TempFile();
+        try
+        {
+            CloudRegistrationStore store =
+                new(path, new InMemoryCloudSecretProtector());
+            await store.SaveEnrolledAsync(
+                "existing-device", "existing-org", "old-cred", null,
+                DateTimeOffset.UtcNow);
+            long version = store.ChangeVersion;
+
+            StubHttpMessageHandler stub = new(_ =>
+                StubHttpMessageHandler.Json(
+                    HttpStatusCode.Unauthorized, "{}"));
+            CloudEnrollmentCoordinator coordinator = new(
+                ClientWith(stub),
+                store);
+
+            CloudEnrollmentResult result = await coordinator.EnrollAsync(
+                "X", "label", force: true);
+
+            Assert.False(result.Success);
+            Assert.Equal(version, store.ChangeVersion);
+            CloudRegistrationView view = await store.GetViewAsync();
+            Assert.Equal("existing-device", view.DeviceId);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     private static string TempFile() =>
         Path.Combine(
             Path.GetTempPath(),
