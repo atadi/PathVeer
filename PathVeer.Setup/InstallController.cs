@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -187,6 +188,8 @@ public sealed class InstallController
             "-Action", action,
             "-PackageDirectory", _packageDirectory,
             "-RecoveryScriptDirectory", _recoveryScriptDirectory,
+            // P3: bind the payload to this bootstrapper's own version.
+            "-ExpectedVersion", CurrentSetupVersion(),
         };
 
         if (action == "install" && installTray) args.Add("-InstallTray");
@@ -194,6 +197,19 @@ public sealed class InstallController
         if (registerShell) args.Add("-RegisterShell");
 
         return args;
+    }
+
+    /// <summary>
+    /// This bootstrapper's friendly version (no +commit), used to bind the
+    /// package payload to the signed Setup executable.
+    /// </summary>
+    internal static string CurrentSetupVersion()
+    {
+        var attr = typeof(InstallController).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>();
+        string info = attr?.InformationalVersion ?? "0.0.0";
+        int space = info.IndexOf(' ');
+        return SetupVersion.Friendly(space >= 0 ? info[..space] : info);
     }
 
     private int Execute(List<string> actionArgs, CancellationToken ct)

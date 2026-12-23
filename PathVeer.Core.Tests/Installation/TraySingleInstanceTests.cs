@@ -13,10 +13,16 @@ namespace PathVeer.Core.Tests.Installation;
 /// </summary>
 public class TraySingleInstanceTests
 {
+    // A unique per-test object name: the installed Tray (or another test run)
+    // may legitimately own the production names on this machine. Production
+    // behavior is unchanged; isolation is test-only.
+    private static string IsolatedName() =>
+        @"Local\PathVeer.Tray.SingleInstance.Test." + Guid.NewGuid().ToString("N");
+
     [Fact]
     public void TryAcquire_ReturnsOwner_FirstCall()
     {
-        using var guard = TraySingleInstance.TryAcquire();
+        using var guard = TraySingleInstance.TryAcquire(IsolatedName());
         Assert.NotNull(guard);
         Assert.True(guard!.IsOwned);
     }
@@ -24,24 +30,26 @@ public class TraySingleInstanceTests
     [Fact]
     public void TryAcquire_DuplicateInSameProcess_ReturnsNull()
     {
-        using var owner = TraySingleInstance.TryAcquire();
+        string name = IsolatedName();
+        using var owner = TraySingleInstance.TryAcquire(name);
         Assert.NotNull(owner);
 
-        // A second acquire (same process, same session name) sees the live
-        // owner and must return null — no second instance.
-        using var duplicate = TraySingleInstance.TryAcquire();
+        // A second acquire (same process, same name) sees the live owner and
+        // must return null - no second instance.
+        using var duplicate = TraySingleInstance.TryAcquire(name);
         Assert.Null(duplicate);
     }
 
     [Fact]
     public void TryAcquire_AfterRelease_Reacquires()
     {
-        var first = TraySingleInstance.TryAcquire();
+        string name = IsolatedName();
+        var first = TraySingleInstance.TryAcquire(name);
         Assert.NotNull(first);
         first!.Dispose();
 
         // Released: the next acquire should succeed.
-        using var second = TraySingleInstance.TryAcquire();
+        using var second = TraySingleInstance.TryAcquire(name);
         Assert.NotNull(second);
         Assert.True(second!.IsOwned);
     }

@@ -87,7 +87,23 @@ param(
     # Phase 37.2: create per-machine Start Menu entries + Apps&Features
     # uninstall registration. Off by default to preserve prior dev behavior.
     [Parameter(Mandatory = $false)]
-    [switch]$RegisterShell
+    [switch]$RegisterShell,
+
+    # Phase 5A.2 (P3): the Setup bootstrapper's own version. When supplied,
+    # the package version must match exactly (payload <-> signed exe binding).
+    [Parameter(Mandatory = $false)]
+    [string]$ExpectedVersion,
+
+    # Phase 5A.2 (P1): Cloud configuration applied ONLY on a genuine fresh
+    # installation. production (default) | staging | none.
+    [Parameter(Mandatory = $false)]
+    [ValidateSet('production', 'staging', 'none')]
+    [string]$CloudEnvironment = 'production',
+
+    # Phase 5A.2 (P7): load function definitions only (focused tests
+    # dot-source the real production control flow without running it).
+    [Parameter(Mandatory = $false)]
+    [switch]$DefinitionOnly
 )
 
 Set-StrictMode -Version Latest
@@ -105,6 +121,10 @@ $CliDir          = Join-Path $InstallRoot 'Cli'
 $TrayDir         = Join-Path $InstallRoot 'Tray'
 $StagingDir      = Join-Path $InstallRoot '.staging'
 $ManifestPath    = Join-Path $InstallRoot 'install-manifest.json'
+# Phase 5A.2 (P7): serialization, durable transaction record and rollback area.
+$LockPath        = Join-Path $InstallRoot '.installer.lock'
+$TransactionPath = Join-Path $InstallRoot '.install-transaction.json'
+$RollbackRoot    = Join-Path $InstallRoot '.rollback'
 
 $ServiceExe = Join-Path $ServiceDir 'PathVeer.Service.exe'
 $CliExe     = Join-Path $CliDir     'PathVeer.Cli.exe'
@@ -200,6 +220,18 @@ function Test-PackageIntegrity {
 
     Write-Step 'Verifying package integrity...'
 
+    # P3: bind the payload to the (signed) Setup bootstrapper's own version.
+    # The hash inventory alone is unsigned, so a substituted package with a
+    # rewritten inventory would otherwise pass.
+    $metadataPath = Join-Path $Directory 'package.json'
+    if (-not (Test-Path $metadataPath)) {
+        throw "package.json not found in $Directory. Refusing an unidentifiable payload."
+    }
+    $metadata = Get-Content $metadataPath -Raw | ConvertFrom-Json
+    if ($ExpectedVersion -and $metadata.version -ne $ExpectedVersion) {
+        throw "Package version '$($metadata.version)' does not match the installer version '$ExpectedVersion'. Installation aborted."
+    }
+
     $checked = 0
 
     foreach ($line in Get-Content $hashFile) {
@@ -213,6 +245,13 @@ function Test-PackageIntegrity {
 
         $expected = $parts[0].Trim()
         $relative = $parts[1].Trim()
+
+        # P3: never follow an inventory entry outside the package directory.
+        if ([IO.Path]::IsPathRooted($relative) -or
+            (($relative -split '[\\/]') -contains '..')) {
+            throw "Unsafe path in package manifest: $relative"
+        }
+
         $full     = Join-Path $Directory $relative
 
         if (-not (Test-Path $full)) {
@@ -228,7 +267,37 @@ function Test-PackageIntegrity {
         $checked++
     }
 
-    Write-Detail "$checked files verified against the package integrity manifest."
+    # P3: the payload must carry valid Authenticode signatures. A development
+    # signature is accepted ONLY through the explicit development mechanism
+    # (PATHVEER_DEV_CODESIGN_THUMBPRINT must equal the signer thumbprint), so
+    # production installation never silently falls back to it.
+    foreach ($component in @(
+            'Service\PathVeer.Service.exe',
+            'Cli\PathVeer.Cli.exe',
+            'Tray\PathVeer.Tray.exe')) {
+        $exe = Join-Path $Directory $component
+        if (-not (Test-Path $exe)) {
+            throw "Required component missing from package: $component"
+        }
+
+        $signature = Get-AuthenticodeSignature -FilePath $exe
+        if ($signature.Status -ne 'Valid') {
+            $devThumbprint = $env:PATHVEER_DEV_CODESIGN_THUMBPRINT
+            $isDevSignature =
+                $devThumbprint -and
+                $signature.SignerCertificate -and
+                $signature.SignerCertificate.Thumbprint -eq $devThumbprint -and
+                $signature.SignerCertificate.Subject -match 'CN=PathVeer Development Code Signing'
+
+            if ($isDevSignature) {
+                Write-Warning "Development-signed payload accepted for '$component' via the explicit development thumbprint (status: $($signature.Status))."
+            } else {
+                throw "Authenticode verification FAILED for '$component' (status: $($signature.Status)). Refusing an untrusted payload."
+            }
+        }
+    }
+
+    Write-Detail "$checked files verified against the package integrity manifest; component signatures checked."
 }
 
 function Stop-InstalledTrayIfRunning {
@@ -339,8 +408,31 @@ function Stop-InstalledTrayIfRunning {
     }
 }
 
+# --- Phase 5A.2 (P7): transaction-safe filesystem/Service seams -------------
+# Thin wrappers around the irreversible operations. Focused tests dot-source
+# this script with -DefinitionOnly and override these functions to inject
+# faults at meaningful boundaries without touching a real installation.
+function Move-InstallItem {
+    param([string]$Source, [string]$Destination)
+    Move-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+}
+
+function Start-PathVeerService {
+    Start-Service -Name $ServiceName -ErrorAction Stop
+}
+
+function Stop-PathVeerService {
+    param([switch]$Force)
+    Stop-Service -Name $ServiceName -Force:$Force -ErrorAction SilentlyContinue
+}
+
+function Test-NewInstallReadiness {
+    Start-Sleep -Seconds 2
+    return (Test-PathVeerReadiness)
+}
+
 function Install-Payload {
-    param([string]$Directory)
+    param([string]$Directory, [string]$RollbackDirectory)
 
     # Stage -> verify -> swap. The live install directory is never observed
     # half-updated, and a bad payload is discarded before anything is replaced.
@@ -392,10 +484,17 @@ function Install-Payload {
         $live   = Join-Path $InstallRoot $component
 
         if (Test-Path $live) {
-            Remove-Item $live -Recurse -Force
+            if ($RollbackDirectory) {
+                # Preserve the working installation instead of destroying it:
+                # same-volume move keeps rollback inexpensive and exact.
+                Move-InstallItem -Source $live `
+                    -Destination (Join-Path $RollbackDirectory $component)
+            } else {
+                Remove-Item $live -Recurse -Force
+            }
         }
 
-        Move-Item $staged $live
+        Move-InstallItem -Source $staged -Destination $live
     }
 
     # Restore preserved configuration over the freshly installed service config.
@@ -405,6 +504,216 @@ function Install-Payload {
     }
 
     Remove-Item $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- Phase 5A.2 (P7): serialization, transaction record, rollback ----------
+
+$script:InstallLock = $null
+
+function Enter-InstallLock {
+    # Exclusive OS file handle: a concurrent install/repair/uninstall fails
+    # safely instead of manipulating the same installation state.
+    if (-not (Test-Path $InstallRoot)) {
+        New-Item -ItemType Directory -Path $InstallRoot -Force | Out-Null
+    }
+
+    try {
+        $script:InstallLock = [System.IO.File]::Open(
+            $LockPath,
+            [System.IO.FileMode]::OpenOrCreate,
+            [System.IO.FileAccess]::ReadWrite,
+            [System.IO.FileShare]::None)
+    } catch {
+        throw "Another PathVeer installation operation is in progress (lock: $LockPath). Close it and retry."
+    }
+
+    $info = [Text.Encoding]::UTF8.GetBytes(
+        "pid=$PID started=$((Get-Date).ToUniversalTime().ToString('O'))")
+    $script:InstallLock.SetLength(0)
+    $script:InstallLock.Write($info, 0, $info.Length)
+    $script:InstallLock.Flush()
+}
+
+function Exit-InstallLock {
+    if ($script:InstallLock) {
+        $script:InstallLock.Dispose()
+        $script:InstallLock = $null
+    }
+}
+
+function Write-TransactionRecord {
+    param([hashtable]$Record)
+
+    $Record['updatedAtUtc'] = (Get-Date).ToUniversalTime().ToString('O')
+    $tmp = "$TransactionPath.tmp"
+    $Record | ConvertTo-Json -Depth 8 | Set-Content -Path $tmp -Encoding UTF8
+
+    # Replace-by-rename so a crash never leaves a half-written record
+    # (same volume: the rename is atomic at the filesystem level).
+    Move-Item -LiteralPath $tmp -Destination $TransactionPath -Force
+}
+
+function Read-TransactionRecord {
+    if (-not (Test-Path $TransactionPath)) { return $null }
+    return Get-Content $TransactionPath -Raw | ConvertFrom-Json -AsHashtable
+}
+
+function Remove-TransactionRecord {
+    Remove-Item $TransactionPath -Force -ErrorAction SilentlyContinue
+    Remove-Item "$TransactionPath.tmp" -Force -ErrorAction SilentlyContinue
+}
+
+function Assert-PathUnderInstallRoot {
+    # A transaction record is untrusted input on recovery: only paths inside
+    # the installation root are ever acted on.
+    param([string]$Path, [string]$Field)
+    $full = [IO.Path]::GetFullPath($Path)
+    $root = [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\') + '\'
+    if (-not $full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Transaction record field '$Field' points outside the installation root; refusing recovery."
+    }
+    return $full
+}
+
+function Test-InstallDiskCapacity {
+    param([long]$RequiredBytes)
+
+    $root = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($InstallRoot))
+    $free = ([IO.DriveInfo]::new($root)).AvailableFreeSpace
+    Write-Detail ("Disk free on {0}: {1:N0} bytes (required ~{2:N0})." -f $root, $free, $RequiredBytes)
+    if ($free -lt $RequiredBytes) {
+        throw "Insufficient disk space for staging and rollback ($free < $RequiredBytes bytes)."
+    }
+}
+
+function Restore-PreviousInstallation {
+    # Restores the pre-upgrade installation from the rollback directory.
+    # Never touches %ProgramData% state or credentials.
+    param([hashtable]$Transaction)
+
+    $rollback = Assert-PathUnderInstallRoot -Path $Transaction['rollbackDir'] -Field 'rollbackDir'
+    $restored = $true
+
+    Write-Step 'Rolling back to the previous installation...'
+
+    try { Stop-PathVeerService -Force } catch { Write-Warning "Could not stop the new service: $($_.Exception.Message)" }
+
+    foreach ($component in @('Service', 'Cli', 'Tray')) {
+        $live = Join-Path $InstallRoot $component
+        $backup = Join-Path $rollback $component
+        try {
+            if (Test-Path $backup) {
+                if (Test-Path $live) { Remove-Item $live -Recurse -Force }
+                Move-InstallItem -Source $backup -Destination $live
+            }
+            elseif (-not (Test-Path $live)) {
+                # Never activated and no rollback copy: the component was
+                # destroyed by a partial activation and cannot be restored.
+                $restored = $false
+                Write-Warning "Component '$component' is missing and has no rollback copy."
+            }
+            # Otherwise the live component is still the original: keep it.
+        } catch {
+            $restored = $false
+            Write-Warning "Could not restore component '$component': $($_.Exception.Message)"
+        }
+    }
+
+    try {
+        $manifestBackup = Join-Path $rollback 'install-manifest.json'
+        if (Test-Path $manifestBackup) { Copy-Item $manifestBackup $ManifestPath -Force }
+        $configBackup = Join-Path $rollback 'appsettings.json'
+        $liveConfig = Join-Path $ServiceDir 'appsettings.json'
+        if (Test-Path $configBackup) { Copy-Item $configBackup $liveConfig -Force }
+    } catch {
+        $restored = $false
+        Write-Warning "Could not restore installation metadata/configuration: $($_.Exception.Message)"
+    }
+
+    if ($Transaction['serviceWasRunning']) {
+        try {
+            Start-PathVeerService
+            $svc = Get-Service -Name $ServiceName
+            $svc.WaitForStatus('Running', $StatusTimeout)
+        } catch {
+            $restored = $false
+            Write-Warning "Previous installation restored but the Service did not restart: $($_.Exception.Message)"
+        }
+    }
+
+    return $restored
+}
+
+function Complete-InterruptedTransaction {
+    # Runs before any new installation. Decides from the durable record
+    # whether to restore the previous installation or finish committed cleanup.
+    $transaction = Read-TransactionRecord
+    if (-not $transaction) { return }
+
+    Write-Step "Found an incomplete installation transaction ($($transaction['id']) from $($transaction['startedAtUtc']))."
+
+    if ([bool]$transaction['committed']) {
+        Write-Detail 'The previous transaction was committed; completing its cleanup.'
+        try {
+            $rollback = Assert-PathUnderInstallRoot -Path $transaction['rollbackDir'] -Field 'rollbackDir'
+            if (Test-Path $rollback) { Remove-Item $rollback -Recurse -Force }
+        } catch { Write-Warning "Cleanup left recovery material in place: $($_.Exception.Message)" }
+        Remove-TransactionRecord
+        return
+    }
+
+    $rollbackDir = $null
+    try {
+        $rollbackDir = Assert-PathUnderInstallRoot -Path $transaction['rollbackDir'] -Field 'rollbackDir'
+    } catch {
+        throw "An interrupted installation was detected but its recovery record is not trustworthy: $($_.Exception.Message) Installation stopped; recovery material was preserved at $TransactionPath."
+    }
+
+    if (-not (Test-Path $rollbackDir)) {
+        throw "An interrupted installation was detected (phase '$($transaction['phase'])') but its rollback material is missing. Installation stopped. Inspect $InstallRoot manually; nothing was deleted."
+    }
+
+    if (Restore-PreviousInstallation -Transaction $transaction) {
+        Write-Ok 'Previous installation restored from the interrupted transaction.'
+        Remove-Item $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-TransactionRecord
+    } else {
+        throw "Automatic recovery of the interrupted installation FAILED. Recovery material was preserved at $rollbackDir and $TransactionPath. Do not delete it; contact the PathVeer operator."
+    }
+}
+
+function Set-CloudConfigurationDefaults {
+    # P1: production (or explicit staging) Cloud configuration for a GENUINE
+    # fresh installation only. Never redirects an existing installation.
+    param([string]$Environment)
+
+    if ($Environment -eq 'none') {
+        Write-Detail 'Cloud defaults not applied (-CloudEnvironment none).'
+        return
+    }
+
+    $configPath = Join-Path $ServiceDir 'appsettings.json'
+    if (-not (Test-Path $configPath)) {
+        Write-Warning "appsettings.json not found at $configPath; Cloud defaults not applied."
+        return
+    }
+
+    $isStaging = $Environment -eq 'staging'
+    $cloud = [ordered]@{
+        BaseUrl           = if ($isStaging) { 'https://staging.pathveer.com' } else { 'https://app.pathveer.com' }
+        HeartbeatInterval = if ($isStaging) { '00:00:30' } else { '00:15:00' }
+        RequestTimeout    = '00:00:20'
+    }
+
+    $json = Get-Content $configPath -Raw | ConvertFrom-Json
+    if ($json.PSObject.Properties.Name -contains 'Cloud') {
+        $json.Cloud = [pscustomobject]$cloud
+    } else {
+        $json | Add-Member -NotePropertyName Cloud -NotePropertyValue ([pscustomobject]$cloud)
+    }
+
+    $json | ConvertTo-Json -Depth 100 | Set-Content -Path $configPath -Encoding UTF8
+    Write-Detail "Cloud configuration applied ($Environment): $($cloud.BaseUrl), interval $($cloud.HeartbeatInterval)."
 }
 
 function Set-PathVeerService {
@@ -833,68 +1142,187 @@ function Invoke-Install {
         exit (Map-CategoryToExitCode 'PackageVerificationFail')
     }
 
-    # 2. Legacy authority down first.
-    $legacyExisted = Test-ServiceExists $LegacyServiceName
+    # Phase 5A.2 (P7): serialized, transactional installation with automatic
+    # rollback and interrupted-transaction recovery.
+    $hadPreviousInstallation =
+        ($null -ne $previousVersion) -or
+        (Test-Path $ManifestPath) -or
+        (Test-ServiceExists $ServiceName) -or
+        (Test-Path (Join-Path $InstallRoot 'Service'))
 
-    if ($legacyExisted) {
-        Write-ProgressRecord -Stage 'StoppingLegacy' -Message 'Stopping legacy IranDirect service...'
-        Stop-ServiceAndVerify -Name $LegacyServiceName -Label 'legacy IranDirect'
-        Disable-LegacyService
-    }
+    Enter-InstallLock
+    $script:InstallTransaction = $null
 
-    # 3. Then the current service, so binaries are replaceable.
-    Write-ProgressRecord -Stage 'StoppingService' -Message 'Stopping PathVeer service...'
-    Stop-ServiceAndVerify -Name $ServiceName -Label 'PathVeer'
-
-    # 3b. Quiesce the installed Tray (path-scoped) BEFORE the destructive
-    # binary swap — the proven file-lock failure (devsign.9/devsign.13).
-    Stop-InstalledTrayIfRunning
-
-    # 4. Replace binaries.
-    Write-ProgressRecord -Stage 'Installing' -Message 'Installing PathVeer binaries...'
-    Install-Payload $PackageDirectory
-
-    # 5. Point SCM at the canonical install root (never a dev checkout).
-    Set-PathVeerService
-
-    # 6. CLI discoverability.
-    Add-CliToPath
-    New-CliCompatibilityShim
-
-    if ($InstallTray) {
-        Set-TrayStartupEntry
-    } else {
-        Write-Detail 'Tray autorun not registered (pass -InstallTray to enable).'
-    }
-
-    # 7. Start and prove health.
-    Write-ProgressRecord -Stage 'StartingService' -Message 'Starting PathVeer service...'
-    Start-Service -Name $ServiceName -ErrorAction Stop
-
-    $service = Get-Service -Name $ServiceName
     try {
+        # Recover (or finish) any transaction an earlier invocation left.
+        Complete-InterruptedTransaction
+
+        # 2. Legacy authority down first.
+        $legacyExisted = Test-ServiceExists $LegacyServiceName
+
+        if ($legacyExisted) {
+            Write-ProgressRecord -Stage 'StoppingLegacy' -Message 'Stopping legacy IranDirect service...'
+            Stop-ServiceAndVerify -Name $LegacyServiceName -Label 'legacy IranDirect'
+            Disable-LegacyService
+        }
+
+        # 3. Prepare the complete new payload and rollback space BEFORE
+        # stopping the running application.
+        $payloadBytes = [long]((Get-ChildItem $PackageDirectory -Recurse -File |
+            Measure-Object Length -Sum).Sum)
+        Test-InstallDiskCapacity -RequiredBytes ([long]($payloadBytes * 3))
+
+        $txId = (Get-Date -Format 'yyyyMMddHHmmss') + '-' +
+            ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        $rollbackDir = Join-Path $RollbackRoot $txId
+        New-Item -ItemType Directory -Path $rollbackDir -Force | Out-Null
+
+        $serviceWasRunning =
+            (Test-ServiceExists $ServiceName) -and
+            ((Get-Service $ServiceName).Status -eq 'Running')
+
+        # Preserve the previous installation manifest and configuration.
+        if (Test-Path $ManifestPath) {
+            Copy-Item $ManifestPath (Join-Path $rollbackDir 'install-manifest.json') -Force
+        }
+        $liveConfig = Join-Path $ServiceDir 'appsettings.json'
+        if (Test-Path $liveConfig) {
+            Copy-Item $liveConfig (Join-Path $rollbackDir 'appsettings.json') -Force
+        }
+
+        $script:InstallTransaction = [ordered]@{
+            id              = $txId
+            startedAtUtc    = (Get-Date).ToUniversalTime().ToString('O')
+            previousVersion = $previousVersion
+            targetVersion   = $version
+            rollbackDir     = $rollbackDir
+            stagingDir      = $StagingDir
+            serviceWasRunning = [bool]$serviceWasRunning
+            phase           = 'prepared'
+            committed       = $false
+        }
+        Write-TransactionRecord -Record $script:InstallTransaction
+
+        # 4. Stop the current service, then quiesce the installed Tray
+        # (path-scoped) BEFORE the binary swap.
+        Write-ProgressRecord -Stage 'StoppingService' -Message 'Stopping PathVeer service...'
+        Stop-ServiceAndVerify -Name $ServiceName -Label 'PathVeer'
+        Stop-InstalledTrayIfRunning
+
+        # 5. Activate the verified payload (previous components preserved).
+        $script:InstallTransaction['phase'] = 'activating'
+        Write-TransactionRecord -Record $script:InstallTransaction
+        Write-ProgressRecord -Stage 'Installing' -Message 'Installing PathVeer binaries...'
+        Install-Payload $PackageDirectory $rollbackDir
+
+        # 5b. Cloud configuration: production defaults ONLY for a genuine
+        # fresh installation. An existing installation is never redirected.
+        if (-not $hadPreviousInstallation) {
+            Set-CloudConfigurationDefaults -Environment $CloudEnvironment
+        } elseif (-not (Test-Path $liveConfig)) {
+            Write-Warning 'Existing installation detected but appsettings.json was missing (repair case). Cloud configuration was NOT changed automatically; review it manually.'
+        }
+
+        # 6. Point SCM at the canonical install root (never a dev checkout).
+        Set-PathVeerService
+
+        # 7. CLI discoverability.
+        Add-CliToPath
+        New-CliCompatibilityShim
+
+        if ($InstallTray) {
+            Set-TrayStartupEntry
+        } else {
+            Write-Detail 'Tray autorun not registered (pass -InstallTray to enable).'
+        }
+
+        # 8. Start and prove health.
+        $script:InstallTransaction['phase'] = 'starting'
+        Write-TransactionRecord -Record $script:InstallTransaction
+
+        Write-ProgressRecord -Stage 'StartingService' -Message 'Starting PathVeer service...'
+        Start-PathVeerService
+
+        $service = Get-Service -Name $ServiceName
         $service.WaitForStatus('Running', $StatusTimeout)
+
+        $readiness = Test-NewInstallReadiness
+        if (-not $readiness.Healthy) {
+            throw "PathVeer started but failed readiness validation: $($readiness.Reason)"
+        }
+
+        Write-Detail "Readiness: $($readiness.Reason)"
+
+        # 9. COMMIT only now: manifest, then the durable committed marker.
+        Write-InstallManifest `
+            -Version $version `
+            -LegacyMigrated $legacyExisted `
+            -PreviousVersion $previousVersion
+
+        $script:InstallTransaction['phase'] = 'committed'
+        $script:InstallTransaction['committed'] = $true
+        Write-TransactionRecord -Record $script:InstallTransaction
+    }
+    catch {
+        $message = $_.Exception.Message
+        Write-Warning "Installation failed: $message"
+
+        $hasRollbackMaterial =
+            $script:InstallTransaction -and
+            $script:InstallTransaction['rollbackDir'] -and
+            (Test-Path $script:InstallTransaction['rollbackDir']) -and
+            @(Get-ChildItem $script:InstallTransaction['rollbackDir'] -ErrorAction SilentlyContinue).Count -gt 0 -and
+            @(Get-ChildItem $script:InstallTransaction['rollbackDir'] -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -in @('Service', 'Cli', 'Tray') }).Count -gt 0
+
+        if ($hasRollbackMaterial) {
+            $script:InstallTransaction['phase'] = 'rollingBack'
+            Write-TransactionRecord -Record $script:InstallTransaction
+
+            if (Restore-PreviousInstallation -Transaction $script:InstallTransaction) {
+                Write-Ok 'The previous installation was restored.'
+                Remove-Item $script:InstallTransaction['rollbackDir'] -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-TransactionRecord
+            } else {
+                Write-ProgressRecord -Stage 'RollbackFailed' -Message 'Automatic rollback was incomplete.'
+                Write-ResultRecord -Success $false -Category 'RollbackFailed' `
+                    -Message "Installation failed ($message) and automatic rollback was INCOMPLETE. Recovery material was preserved at $($script:InstallTransaction['rollbackDir']) and $TransactionPath. Do not delete it; contact the PathVeer operator."
+                exit 1
+            }
+        } else {
+            # Failure before any replacement (or a fresh installation):
+            # remove ONLY resources created by this failed attempt.
+            Remove-TransactionRecord
+            Remove-Item $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
+            try { Stop-PathVeerService -Force } catch { }
+            if (-not $hadPreviousInstallation) {
+                if (Test-ServiceExists $ServiceName) { & sc.exe delete $ServiceName | Out-Null }
+                foreach ($component in @('Service', 'Cli', 'Tray')) {
+                    Remove-Item (Join-Path $InstallRoot $component) -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                Write-Warning 'Fresh installation failed; the application files created by this attempt were removed. %ProgramData%\PathVeer was NOT touched.'
+            }
+        }
+
+        Write-ProgressRecord -Stage 'InstallFailed' -Message $message
+        Write-ResultRecord -Success $false -Category 'InstallFailed' -Message $message
+        exit 1
+    }
+    finally {
+        Exit-InstallLock
+    }
+
+    # Post-commit cleanup: the installation is committed and working. A
+    # cleanup failure must never roll it back.
+    try {
+        if ($script:InstallTransaction['rollbackDir'] -and
+            (Test-Path $script:InstallTransaction['rollbackDir'])) {
+            Remove-Item $script:InstallTransaction['rollbackDir'] -Recurse -Force
+        }
+        Remove-TransactionRecord
     } catch {
-        Write-ProgressRecord -Stage 'ServiceFailed' -Message $_.Exception.Message
-        Write-ResultRecord -Success $false -Category 'ServiceFailed' `
-            -Message 'PathVeer did not reach Running. The legacy service remains stopped and disabled, so no second authority is active.'
-        exit (Map-CategoryToExitCode 'ServiceFailed')
+        Write-Warning "Post-commit cleanup was incomplete ($($_.Exception.Message)); the committed installation remains active. Recovery material: $RollbackRoot"
     }
-
-    Start-Sleep -Seconds 2
-    $readiness = Test-PathVeerReadiness
-
-    if (-not $readiness.Healthy) {
-        Write-Warning "Readiness validation failed: $($readiness.Reason)"
-        Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
-
-        Write-ProgressRecord -Stage 'ReadinessFailed' -Message $readiness.Reason
-        Write-ResultRecord -Success $false -Category 'ReadinessFailed' `
-            -Message "PathVeer started but failed readiness validation. It has been stopped and the legacy service was NOT removed, so rollback remains possible."
-        exit (Map-CategoryToExitCode 'ReadinessFailed')
-    }
-
-    Write-Detail "Readiness: $($readiness.Reason)"
 
     # 8. Only now retire the legacy service.
     $legacyRemoved = $false
@@ -939,11 +1367,6 @@ function Invoke-Install {
         New-StartMenuEntries
         Register-Uninstall
     }
-
-    Write-InstallManifest `
-        -Version $version `
-        -LegacyMigrated $legacyExisted `
-        -PreviousVersion $previousVersion
 
     Write-ProgressRecord -Stage 'Finished' -Message "PathVeer $version installed."
 
@@ -1138,9 +1561,11 @@ function Invoke-StateJson {
     }
 }
 
-switch ($Action) {
-    'install'   { Invoke-Install }
-    'uninstall' { Invoke-Uninstall }
-    'status'    { Invoke-Status }
-    'statejson' { Invoke-StateJson }
+if (-not $DefinitionOnly) {
+    switch ($Action) {
+        'install'   { Invoke-Install }
+        'uninstall' { Invoke-Uninstall }
+        'status'    { Invoke-Status }
+        'statejson' { Invoke-StateJson }
+    }
 }

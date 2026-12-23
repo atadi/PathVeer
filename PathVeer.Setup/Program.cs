@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using PathVeer.Core.Installer;
 
@@ -131,60 +132,68 @@ public static class Program
             return SetupExitCodes.ScriptResourceMissing;
         }
 
-        // Full provenance (includes +<commit>) kept for diagnostics/logging;
-        // the interactive form receives the friendly version without the SHA.
-        string fullVersion = ThisVersion();
-        string friendlyVersion = SetupVersion.Friendly(fullVersion);
-
-        SafeWriteLine($"PathVeer Setup {fullVersion}");
-        SafeWriteLine($"Package: {packageDirectory}");
-        SafeWriteLine();
-
-        // Phase 37.2 mandatory: the hosted components are framework-dependent.
-        var runtime = RuntimePrerequisite.Check();
-        if (!runtime.Satisfied)
+        try
         {
-            SafeWriteError("ERROR: " + runtime.Message);
-            if (!quiet)
+            // Full provenance (includes +<commit>) kept for diagnostics/logging;
+            // the interactive form receives the friendly version without the SHA.
+            string fullVersion = ThisVersion();
+            string friendlyVersion = SetupVersion.Friendly(fullVersion);
+
+            SafeWriteLine($"PathVeer Setup {fullVersion}");
+            SafeWriteLine($"Package: {packageDirectory}");
+            SafeWriteLine();
+
+            // Phase 37.2 mandatory: the hosted components are framework-dependent.
+            var runtime = RuntimePrerequisite.Check();
+            if (!runtime.Satisfied)
             {
-                MessageBox.Show(
-                    runtime.Message,
-                    "PathVeer Setup — missing prerequisite",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Warning);
+                SafeWriteError("ERROR: " + runtime.Message);
+                if (!quiet)
+                {
+                    MessageBox.Show(
+                        runtime.Message,
+                        "PathVeer Setup — missing prerequisite",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                }
+
+                return SetupExitCodes.RuntimePrerequisiteMissing;
             }
 
-            return SetupExitCodes.RuntimePrerequisiteMissing;
+            var controller = new InstallController(
+                scriptPath,
+                packageDirectory,
+                Path.GetDirectoryName(scriptPath)!);
+
+            if (quiet)
+            {
+                return RunQuiet(controller, args);
+            }
+
+            ApplicationConfiguration.Initialize();
+            using var form = new InstallForm(controller, friendlyVersion, launchOperationId: ParseLaunchOperationId(args));
+            Application.Run(form);
+
+            // DIRECT-ELEVATED case (Setup opened via "Run as administrator"): there
+            // is no ordinary non-elevated parent to own the Tray launch. The Tray
+            // MUST NOT be launched elevated (devsign.10 fail-safe). The elevated
+            // child recorded a request tagged with this same id, but we deliberately
+            // do NOT consume it here — consuming would spawn an elevated Tray.
+            // We leave the request unconsumed (or delete it) so no elevated Tray is
+            // ever produced; the user opens the Tray from the Start Menu / next
+            // sign-in. This is the certified safe v1 behavior.
+            CleanupLaunchRequest(EnsureOperationId(null));
+
+            // The form carries the authoritative operation result. The explicit
+            // contract prevents a closed failure window from being silently reported
+            // as success (NEW ISSUE #2). Closing before mutation == user cancel.
+            return form.ResultExitCode;
         }
-
-        var controller = new InstallController(
-            scriptPath,
-            packageDirectory,
-            Path.GetDirectoryName(scriptPath)!);
-
-        if (quiet)
+        finally
         {
-            return RunQuiet(controller, args);
+            // Always remove the privileged extraction directory.
+            CleanupExtractionDirectory(scriptPath);
         }
-
-        ApplicationConfiguration.Initialize();
-        using var form = new InstallForm(controller, friendlyVersion, launchOperationId: ParseLaunchOperationId(args));
-        Application.Run(form);
-
-        // DIRECT-ELEVATED case (Setup opened via "Run as administrator"): there
-        // is no ordinary non-elevated parent to own the Tray launch. The Tray
-        // MUST NOT be launched elevated (devsign.10 fail-safe). The elevated
-        // child recorded a request tagged with this same id, but we deliberately
-        // do NOT consume it here — consuming would spawn an elevated Tray.
-        // We leave the request unconsumed (or delete it) so no elevated Tray is
-        // ever produced; the user opens the Tray from the Start Menu / next
-        // sign-in. This is the certified safe v1 behavior.
-        CleanupLaunchRequest(EnsureOperationId(null));
-
-        // The form carries the authoritative operation result. The explicit
-        // contract prevents a closed failure window from being silently reported
-        // as success (NEW ISSUE #2). Closing before mutation == user cancel.
-        return form.ResultExitCode;
     }
 
     // Generates a stable per-invocation id. When the caller already provided
@@ -319,12 +328,11 @@ public static class Program
         }
 
         // Unique, access-restricted temp location; verify before execution.
-        string tempDir = Path.Combine(
-            Path.GetTempPath(), "PathVeer.Setup." + Path.GetRandomFileName());
-        Directory.CreateDirectory(tempDir);
+        string tempDir = CreateRestrictedExtractionDirectory();
         string path = Path.Combine(tempDir, "Install-PathVeer.ps1");
 
-        using (var fileStream = File.Create(path))
+        using (var fileStream = new FileStream(
+            path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
             stream.CopyTo(fileStream);
         }
@@ -341,11 +349,78 @@ public static class Program
                 continue;
             }
 
-            using var output = File.Create(Path.Combine(tempDir, file));
+            using var output = new FileStream(
+                Path.Combine(tempDir, file),
+                FileMode.CreateNew, FileAccess.Write, FileShare.None);
             recoveryStream.CopyTo(output);
         }
 
         return path;
+    }
+
+    /// <summary>
+    /// Creates the extraction directory with a restrictive DACL FROM THE
+    /// START (inheritance disabled; only this user, SYSTEM and
+    /// Administrators), so no lower-privileged local user can modify the
+    /// privileged scripts between extraction and execution. Refuses reparse
+    /// points so extraction can never be redirected outside the destination.
+    /// </summary>
+    internal static string CreateRestrictedExtractionDirectory()
+    {
+        string tempDir = Path.Combine(
+            Path.GetTempPath(), "PathVeer.Setup." + Path.GetRandomFileName());
+
+        Directory.CreateDirectory(tempDir);
+
+        if (File.GetAttributes(tempDir).HasFlag(FileAttributes.ReparsePoint)
+            || new DirectoryInfo(tempDir).LinkTarget is not null)
+        {
+            Directory.Delete(tempDir, recursive: true);
+            throw new IOException(
+                "Refusing to extract into a reparse-point directory.");
+        }
+
+        var security = new DirectorySecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+
+        const InheritanceFlags inherit =
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+
+        void Allow(string identity) =>
+            security.AddAccessRule(new FileSystemAccessRule(
+                identity,
+                FileSystemRights.FullControl,
+                inherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+
+        Allow(WindowsIdentity.GetCurrent().User!.Value);
+        Allow(new SecurityIdentifier(
+            WellKnownSidType.LocalSystemSid, null).Value);
+        Allow(new SecurityIdentifier(
+            WellKnownSidType.BuiltinAdministratorsSid, null).Value);
+
+        new DirectoryInfo(tempDir).SetAccessControl(security);
+        return tempDir;
+    }
+
+    /// <summary>
+    /// Removes the extraction directory (best effort). Never fails the setup.
+    /// </summary>
+    internal static void CleanupExtractionDirectory(string scriptPath)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(scriptPath);
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+        catch
+        {
+            // Best effort: a leftover protected temp dir is harmless.
+        }
     }
 
     private static int RelaunchElevated(string[] args, bool quiet)
