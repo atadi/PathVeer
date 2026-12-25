@@ -98,10 +98,43 @@ from the Start Menu (or next sign-in); it must never run elevated/LocalSystem.
 Interactive setup offers "Launch PathVeer Tray after setup" and launches it in
 the ordinary user session.
 
-## Payload authenticity
+## Authenticated payload trust chain
 
-Before any destructive operation the installer verifies: the package hash
-inventory (with traversal/rooted-path rejection), the package version against
-the signed Setup executable's own version, and Authenticode signatures of the
-three component executables. A development signature is accepted only through
-the explicit `PATHVEER_DEV_CODESIGN_THUMBPRINT` mechanism (never silently).
+The component payload is supplied as a sibling `PathVeer-<version>` directory
+to the signed `PathVeerSetup-<version>-win-x64.exe`; it is NOT embedded inside
+Setup. Before any destructive operation the elevated installer authenticates
+the complete payload through this chain:
+
+1. **Authenticode-signed Setup** embeds the canonical `Install-PathVeer.ps1`,
+   which carries the built-in ES256 public trust anchors matching
+   `PathVeer.Core.Update.BuiltInReleaseTrust` (`pv-meta-prod-2026-01` and
+   `pv-meta-dev-2026-01`); no external trust configuration is used.
+2. Setup passes `-ExpectedVersion` from its own assembly version.
+3. **`package-inventory.json`** is generated over every file in the finalized
+   package (after Authenticode signing of the component EXEs) and signed with
+   the existing ES256 release-metadata infrastructure by
+   `New-PathVeerRelease.ps1` / `Sign-ReleaseManifest.ps1`.
+4. The elevated installer verifies the ES256 signature against the embedded
+   public key, requires `version` in the signed inventory to equal
+   `-ExpectedVersion` and `package.json`, and requires an **exact file-set
+   match**: every file under the package must be listed in the signed inventory
+   and match its SHA-256; missing, modified, unexpected, rooted, parent-
+   traversing or reparse-point files cause rejection.
+5. Authenticode is required on Service, Cli and Tray executables. The
+   development metadata key and development Authenticode certificate are
+   accepted **only** through the explicit `PATHVEER_DEV_CODESIGN_THUMBPRINT`
+   mechanism; production never silently falls back to unsigned or dev-signed
+   behavior. Unsigned `Development/Unsigned` packages are rejected by the
+   installer.
+
+`package-hashes.sha256` is retained only as a legacy integrity sidecar; it is
+itself listed in the signed inventory and is never a trust anchor.
+
+## Post-install verification wrapper disposition
+
+No post-install verification wrapper with stale `VersionInfo` reads exists in
+this repository. The previously used wrapper was an external operator script.
+Use the reliable procedure in the section above: installer exit code, a fresh
+read of `install-manifest.json`, a fresh binary identity query, and Service
+readiness through IPC (`PathVeer.Cli.exe status`). Do not reuse cached
+`Get-Item`/`VersionInfo` objects from before the installer exit.

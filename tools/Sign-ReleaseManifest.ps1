@@ -98,7 +98,9 @@ function ConvertTo-CanonicalJson {
             $pairs = @()
             $names = @()
             foreach ($p in $Element.EnumerateObject()) { $names += $p.Name }
-            foreach ($k in ($names | Sort-Object)) {
+            # Ordinal sort matches PathVeer.Core.Update.JsonCanonicalizer exactly.
+            [Array]::Sort($names, [StringComparer]::Ordinal)
+            foreach ($k in $names) {
                 $pairs += ('"{0}":{1}' -f (Escape-JsonString $k), (ConvertTo-CanonicalJson $Element.GetProperty($k)))
             }
             return '{' + ($pairs -join ',') + '}'
@@ -164,21 +166,22 @@ if ($VerifyOnly) {
     $vPayload = ConvertTo-CanonicalJson $cleanDoc.RootElement
     $vBytes = [System.Text.Encoding]::UTF8.GetBytes($vPayload)
 
-    # Public-only EC key import is unreliable on this SDK/PowerShell surface, so the
-    # publisher verify gate accepts the 96-byte private blob (X|Y|D) — available in any
-    # signing-capable environment — and imports it as full EC parameters (works, as the
-    # signer proves). The C# client verifies the same manifest with the 64-byte public
-    # key (see ReleaseSignatureVerifier). Both verify the identical canonical payload.
-    if ($trustBytes.Length -eq 96) {
+    # Accepts either the 64-byte public key (Q.X||Q.Y, same as the C# client's
+    # ReleaseSignatureVerifier) or the 96-byte private blob (X|Y|D).
+    if ($trustBytes.Length -eq 64 -or $trustBytes.Length -eq 96) {
         $tx = New-Object byte[] 32; [Array]::Copy($trustBytes, 0, $tx, 0, 32)
         $ty = New-Object byte[] 32; [Array]::Copy($trustBytes, 32, $ty, 0, 32)
-        $td = New-Object byte[] 32; [Array]::Copy($trustBytes, 64, $td, 0, 32)
+        $qp = [System.Security.Cryptography.ECPoint]::new()
+        $qp.X = $tx; $qp.Y = $ty
         $kp = [System.Security.Cryptography.ECParameters]::new()
         $kp.Curve = [System.Security.Cryptography.ECCurve+NamedCurves]::nistP256
-        $kp.Q = [System.Security.Cryptography.ECPoint]::new()
-        $kp.Q.X = $tx; $kp.Q.Y = $ty; $kp.D = $td
+        $kp.Q = $qp
+        if ($trustBytes.Length -eq 96) {
+            $td = New-Object byte[] 32; [Array]::Copy($trustBytes, 64, $td, 0, 32)
+            $kp.D = $td
+        }
     } else {
-        throw "On this platform the PowerShell verify gate requires the 96-byte private blob (X|Y|D). The production client verifies with the 64-byte public key in C# (ReleaseSignatureVerifier)."
+        throw "TrustedKey must be 64 bytes (public X|Y) or 96 bytes (private X|Y|D)."
     }
     $vEcdsa = [System.Security.Cryptography.ECDsa]::Create()
     $vEcdsa.ImportParameters($kp)
@@ -235,9 +238,10 @@ if (-not [string]::IsNullOrWhiteSpace($SignerCommand)) {
         if ($entry -match '^([^:]+):(.+)$') {
             $tPub = [System.Convert]::FromBase64String($Matches[2])
             if ($tPub.Length -eq 64) {
+                $qx = [byte[]]::new(32); [Array]::Copy($tPub, 0, $qx, 0, 32)
+                $qy = [byte[]]::new(32); [Array]::Copy($tPub, 32, $qy, 0, 32)
                 $qp = [System.Security.Cryptography.ECPoint]::new()
-                $qp.X = [byte[]]::new(32); [Array]::Copy($tPub, 0, $qp.X, 0, 32)
-                $qp.Y = [byte[]]::new(32); [Array]::Copy($tPub, 32, $qp.Y, 0, 32)
+                $qp.X = $qx; $qp.Y = $qy
                 $kp = [System.Security.Cryptography.ECParameters]::new()
                 $kp.Curve = [System.Security.Cryptography.ECCurve+NamedCurves]::nistP256
                 $kp.Q = $qp

@@ -359,26 +359,28 @@ public static class Program
     }
 
     /// <summary>
-    /// Creates the extraction directory with a restrictive DACL FROM THE
-    /// START (inheritance disabled; only this user, SYSTEM and
-    /// Administrators), so no lower-privileged local user can modify the
-    /// privileged scripts between extraction and execution. Refuses reparse
-    /// points so extraction can never be redirected outside the destination.
+    /// Creates the extraction directory with a privileged-only DACL AT CREATION
+    /// (inheritance disabled; SYSTEM and Administrators only). This executable
+    /// has already passed the elevation gate, so the ordinary (non-elevated)
+    /// token of the same user is NOT in Administrators and cannot modify the
+    /// privileged scripts between extraction and execution. Using
+    /// <see cref="DirectoryInfo.Create(DirectorySecurity)"/> avoids the earlier
+    /// TOCTOU window where the directory existed briefly with the inherited
+    /// user-writable DACL before SetAccessControl ran. Refuses reparse points
+    /// on both the parent and the created directory.
     /// </summary>
     internal static string CreateRestrictedExtractionDirectory()
     {
-        string tempDir = Path.Combine(
-            Path.GetTempPath(), "PathVeer.Setup." + Path.GetRandomFileName());
-
-        Directory.CreateDirectory(tempDir);
-
-        if (File.GetAttributes(tempDir).HasFlag(FileAttributes.ReparsePoint)
-            || new DirectoryInfo(tempDir).LinkTarget is not null)
+        string parent = Path.GetTempPath();
+        if (new DirectoryInfo(parent).Attributes.HasFlag(FileAttributes.ReparsePoint)
+            || new DirectoryInfo(parent).LinkTarget is not null)
         {
-            Directory.Delete(tempDir, recursive: true);
             throw new IOException(
-                "Refusing to extract into a reparse-point directory.");
+                "Refusing to extract under a reparse-point temp directory.");
         }
+
+        string tempDir = Path.Combine(
+            parent, "PathVeer.Setup." + Path.GetRandomFileName());
 
         var security = new DirectorySecurity();
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
@@ -386,21 +388,32 @@ public static class Program
         const InheritanceFlags inherit =
             InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
 
-        void Allow(string identity) =>
+        void Allow(SecurityIdentifier sid) =>
             security.AddAccessRule(new FileSystemAccessRule(
-                identity,
+                sid,
                 FileSystemRights.FullControl,
                 inherit,
                 PropagationFlags.None,
                 AccessControlType.Allow));
 
-        Allow(WindowsIdentity.GetCurrent().User!.Value);
-        Allow(new SecurityIdentifier(
-            WellKnownSidType.LocalSystemSid, null).Value);
-        Allow(new SecurityIdentifier(
-            WellKnownSidType.BuiltinAdministratorsSid, null).Value);
+        // Deliberately NO current-user SID: under UAC the elevated token has
+        // Administrators enabled while the non-elevated token does not, so
+        // granting the current user FullControl exposed the extracted scripts
+        // to the ordinary user process.
+        Allow(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null));
+        Allow(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
 
-        new DirectoryInfo(tempDir).SetAccessControl(security);
+        var info = new DirectoryInfo(tempDir);
+        info.Create(security);
+
+        if (info.Attributes.HasFlag(FileAttributes.ReparsePoint)
+            || info.LinkTarget is not null)
+        {
+            info.Delete(recursive: true);
+            throw new IOException(
+                "Refusing to extract into a reparse-point directory.");
+        }
+
         return tempDir;
     }
 

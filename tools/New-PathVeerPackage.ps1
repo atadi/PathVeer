@@ -20,9 +20,15 @@
             package.json
 
     package-hashes.sha256 provides INTEGRITY only (detects corruption or
-    truncation). It does NOT provide authenticity — that requires Authenticode
-    signing, which is a documented release prerequisite and is deliberately not
-    simulated here.
+    truncation). It does NOT provide authenticity. Authenticity of the COMPLETE
+    payload comes from package-inventory.json: a complete SHA-256 inventory of
+    every file in the package, signed with the existing ES256 release-metadata
+    signing infrastructure by New-PathVeerRelease.ps1 (after Authenticode
+    signing has finalized the PE bytes). The elevated installer verifies that
+    ES256 signature against built-in public trust anchors and requires an exact
+    file-set match, so modified, missing or unexpected payload files are
+    rejected. Unsigned development packages are intentionally rejected by the
+    installer.
 
 .PARAMETER Version
     Product version stamped into the package, e.g. 1.0.0.
@@ -189,7 +195,38 @@ function New-HashManifest {
 
     Set-Content -Path $hashFile -Value $lines -Encoding ASCII
 
-    Write-Host "  $($lines.Count) files hashed." -ForegroundColor DarkGray
+    # Complete authenticated inventory: every file in the package except the
+    # inventory itself (including package.json, package-hashes.sha256, all
+    # runtime DLLs, PDBs and config files). Released packages get this inventory
+    # signed by Sign-ReleaseManifest.ps1 after Authenticode signing; the elevated
+    # installer refuses an unsigned inventory or any file-set mismatch.
+    $inventoryPath = Join-Path $canonicalRoot 'package-inventory.json'
+    if (Test-Path $inventoryPath) {
+        Remove-Item $inventoryPath -Force
+    }
+
+    $files = [ordered]@{}
+    foreach ($line in $lines) {
+        $sep = $line.IndexOf(' ')
+        $files[$line.Substring($sep + 1)] = $line.Substring(0, $sep)
+    }
+
+    $inventory = [ordered]@{
+        schemaVersion = 1
+        product       = 'PathVeer'
+        version       = $Version
+        architecture  = $RuntimeIdentifier
+        fileCount     = $files.Count
+        files         = $files
+        signed        = $false
+    }
+
+    [System.IO.File]::WriteAllText(
+        $inventoryPath,
+        ($inventory | ConvertTo-Json -Depth 6),
+        [System.Text.UTF8Encoding]::new($false))
+
+    Write-Host "  $($lines.Count) files hashed; package inventory generated." -ForegroundColor DarkGray
 }
 
 function New-PackageMetadata {

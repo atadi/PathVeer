@@ -213,6 +213,19 @@ if ($SignedMode) {
         -RuntimeIdentifier $RuntimeIdentifier `
         -HashOnly
     if ($LASTEXITCODE -ne 0) { throw "Inner package hash refresh failed after signing." }
+
+    # Sign the COMPLETE package inventory (every file in the package, including
+    # all runtime DLLs, config and scripts) with the existing ES256 release
+    # metadata key. This is the authenticated payload trust chain verified by
+    # the elevated installer; an unsigned or tampered inventory is refused.
+    $inventoryPath = Join-Path $SignedPackageDir 'package-inventory.json'
+    Write-Step "3c/4 Signing package inventory (ES256, $MetadataKeyId)..."
+    & pwsh -NoLogo -NoProfile -File $SignManifestStep `
+        -ManifestPath $inventoryPath `
+        -KeyId $MetadataKeyId `
+        -ProductionKeyStore $ProductionKeyStore `
+        -FailIfUnavailable:$true
+    if ($LASTEXITCODE -ne 0) { throw "Package inventory signing failed ($Mode requires signed payload evidence)." }
 }
 else {
     Write-Step "3/4 Signing SKIPPED (mode '$Mode')."

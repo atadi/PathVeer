@@ -136,6 +136,16 @@ $LegacyTrayRunValue   = 'IranDirect Tray'
 
 $StatusTimeout = [TimeSpan]::FromSeconds(30)
 
+# Built-in ES256 release-metadata trust anchors (PUBLIC keys only). Identical to
+# PathVeer.Core.Update.BuiltInReleaseTrust. Embedded in this script, which is in
+# turn embedded in the Authenticode-signed Setup executable, so the elevated
+# installer authenticates the COMPLETE package inventory with no external trust
+# configuration. Production never silently falls back to the dev anchor.
+$TrustedReleaseKeys = @{
+    'pv-meta-prod-2026-01' = 'fN95fm+Do+CGr8RLvC+XBJIhtATr4D63gbpIJhL0w+c/9YKJ6DwcsWnU65Gfmu8OLFWg3VyMn2Mp1N6ZVpmWJg=='
+    'pv-meta-dev-2026-01'  = '6XdfR5MMwotrORvcTlrNtKNLuFzUis2tFR4/rBBX/i1ZuJwO5CV9ZMYsbijyz8hDGSzHxmYoxomeZUlgbc8NmA=='
+}
+
 # --- helpers ---------------------------------------------------------------
 
 function Write-Step   { param([string]$m) Write-Host $m -ForegroundColor Cyan }
@@ -174,6 +184,100 @@ function Get-ServiceBinaryPath {
     return $null
 }
 
+function Get-ServiceConfigurationSnapshot {
+    # Captures the installation-owned SCM settings before Set-PathVeerService
+    # mutates them, so rollback can restore the exact previous configuration
+    # (binary path, startup type, display name, description, account and
+    # recovery settings). Service account is recorded for verification; the
+    # installer never modifies it.
+    param([string]$Name)
+
+    if (-not (Test-ServiceExists $Name)) { return $null }
+
+    $qc = @(& sc.exe qc $Name 2>$null)
+    $qf = @(& sc.exe qfailure $Name 2>$null)
+    $qff = @(& sc.exe qfailureflag $Name 2>$null)
+    $cim = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction SilentlyContinue
+
+    $startArgument = $null
+    foreach ($line in $qc) {
+        if ($line -match 'START_TYPE\s*:\s*\d+\s+(\S+)(?:\s+\(([^)]+)\))?') {
+            $kind = $Matches[1]
+            $modifier = $Matches[2]
+            if ($kind -eq 'AUTO_START' -and $modifier -match 'DELAYED') { $startArgument = 'delayed-auto' }
+            elseif ($kind -eq 'AUTO_START') { $startArgument = 'auto' }
+            elseif ($kind -eq 'DEMAND_START') { $startArgument = 'demand' }
+            elseif ($kind -eq 'DISABLED') { $startArgument = 'disabled' }
+            elseif ($kind -eq 'BOOT_START') { $startArgument = 'boot' }
+            elseif ($kind -eq 'SYSTEM_START') { $startArgument = 'system' }
+        }
+    }
+
+    $displayName = if ($cim) { [string]$cim.DisplayName } else { $null }
+    $description = if ($cim) { [string]$cim.Description } else { $null }
+    $account = if ($cim) { [string]$cim.StartName } else { $null }
+
+    $failureReset = $null
+    $failureActions = @()
+    foreach ($line in $qf) {
+        if ($line -match 'RESET_PERIOD \(in seconds\)\s*:\s*(INFINITE|\d+)') {
+            $failureReset = $Matches[1]
+        } elseif ($line -match '(RESTART|REBOOT|RUN_COMMAND|NONE)\s*--\s*Delay\s*=\s*(\d+)\s*milliseconds') {
+            $action = switch ($Matches[1]) {
+                'RESTART'     { 'restart' }
+                'REBOOT'      { 'reboot' }
+                'RUN_COMMAND' { 'run' }
+                'NONE'        { 'none' }
+            }
+            $failureActions += "$action/$($Matches[2])"
+        }
+    }
+
+    $failureFlag = $null
+    foreach ($line in $qff) {
+        if ($line -imatch 'FAILURE_ACTIONS_ON_NONCRASH_FAILURES\s*:\s*(TRUE|FALSE|0|1)') {
+            $failureFlag = if ($Matches[1] -ieq 'TRUE' -or $Matches[1] -eq '1') { '1' } else { '0' }
+        }
+    }
+
+    return @{
+        binaryPath     = Get-ServiceBinaryPath $Name
+        startArgument  = $startArgument
+        displayName    = $displayName
+        description    = $description
+        account        = $account
+        failureReset   = $failureReset
+        failureActions = $failureActions
+        failureFlag    = $failureFlag
+    }
+}
+
+function Restore-ServiceConfiguration {
+    param([string]$Name, [hashtable]$Snapshot)
+
+    if (-not $Snapshot -or -not (Test-ServiceExists $Name)) { return }
+
+    $configArgs = @('config', $Name)
+    if ($Snapshot['binaryPath']) { $configArgs += "binPath= `"$($Snapshot['binaryPath'])`"" }
+    if ($Snapshot['startArgument']) { $configArgs += "start= $($Snapshot['startArgument'])" }
+    if ($Snapshot['displayName']) { $configArgs += "displayName= `"$($Snapshot['displayName'])`"" }
+    if ($configArgs.Count -gt 2) {
+        & sc.exe @configArgs | Out-Null
+    }
+    if ($null -ne $Snapshot['description']) {
+        & sc.exe description $Name $Snapshot['description'] | Out-Null
+    }
+    if ($Snapshot['failureReset'] -and $Snapshot['failureActions'].Count -gt 0) {
+        & sc.exe failure $Name "reset= $($Snapshot['failureReset'])" `
+            "actions= $($Snapshot['failureActions'] -join '/')" | Out-Null
+    }
+    if ($null -ne $Snapshot['failureFlag']) {
+        & sc.exe failureflag $Name $Snapshot['failureFlag'] | Out-Null
+    }
+
+    Write-Detail "Restored previous SCM configuration for '$Name'."
+}
+
 function Stop-ServiceAndVerify {
     param([string]$Name, [string]$Label)
 
@@ -209,65 +313,233 @@ function Disable-LegacyService {
     Write-Detail 'Legacy IranDirect service disabled (kept for rollback).'
 }
 
+# Canonical JSON and ES256 verification matching PathVeer.Core.Update.JsonCanonicalizer
+# and tools/Sign-ReleaseManifest.ps1 (sorted keys, compact UTF-8; signature and
+# signed envelope fields excluded from the signed payload).
+function ConvertTo-PathVeerJsonString {
+    param([string]$s)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $s.ToCharArray()) {
+        if ($ch -eq [char]'"') { $sb.Append('\"') | Out-Null }
+        elseif ($ch -eq [char]'\') { $sb.Append('\\') | Out-Null }
+        elseif ([int]$ch -lt 0x20) { $sb.Append(('\u{0:x4}' -f [int]$ch)) | Out-Null }
+        else { $sb.Append($ch) | Out-Null }
+    }
+    return $sb.ToString()
+}
+
+function ConvertTo-PathVeerCanonicalJson {
+    param($Element)
+    switch ($Element.ValueKind) {
+        ([System.Text.Json.JsonValueKind]::Object) {
+            $names = @()
+            foreach ($p in $Element.EnumerateObject()) { $names += $p.Name }
+            [Array]::Sort($names, [StringComparer]::Ordinal)
+            $pairs = @()
+            foreach ($k in $names) {
+                $pairs += ('"{0}":{1}' -f (ConvertTo-PathVeerJsonString $k),
+                    (ConvertTo-PathVeerCanonicalJson $Element.GetProperty($k)))
+            }
+            return '{' + ($pairs -join ',') + '}'
+        }
+        ([System.Text.Json.JsonValueKind]::Array) {
+            $items = @()
+            foreach ($item in $Element.EnumerateArray()) {
+                $items += ConvertTo-PathVeerCanonicalJson $item
+            }
+            return '[' + ($items -join ',') + ']'
+        }
+        ([System.Text.Json.JsonValueKind]::String) {
+            return '"' + (ConvertTo-PathVeerJsonString $Element.GetString()) + '"'
+        }
+        ([System.Text.Json.JsonValueKind]::Number) {
+            $l = 0; $d = 0.0
+            if ($Element.TryGetInt64([ref]$l) -and $Element.TryGetDouble([ref]$d) -and $l -eq $d) {
+                return [string]$l
+            }
+            return [string]$d
+        }
+        ([System.Text.Json.JsonValueKind]::True) { return 'true' }
+        ([System.Text.Json.JsonValueKind]::False) { return 'false' }
+        ([System.Text.Json.JsonValueKind]::Null) { return 'null' }
+        default { return 'null' }
+    }
+}
+
+function Test-PathVeerEs256Signature {
+    param(
+        [string]$RawJson,
+        [string]$PublicKeyBase64,
+        [string]$SignatureBase64
+    )
+
+    try {
+        $node = [System.Text.Json.Nodes.JsonNode]::Parse($RawJson)
+        $node.AsObject().Remove('signature') | Out-Null
+        $node.AsObject().Remove('signed') | Out-Null
+        $doc = [System.Text.Json.JsonDocument]::Parse($node.ToString())
+        try {
+            $payload = [Text.Encoding]::UTF8.GetBytes(
+                (ConvertTo-PathVeerCanonicalJson $doc.RootElement))
+            $pub = [Convert]::FromBase64String($PublicKeyBase64)
+            if ($pub.Length -ne 64) { return $false }
+            $qx = [byte[]]::new(32); $qy = [byte[]]::new(32)
+            [Array]::Copy($pub, 0, $qx, 0, 32)
+            [Array]::Copy($pub, 32, $qy, 0, 32)
+            $q = [Security.Cryptography.ECPoint]::new()
+            $q.X = $qx; $q.Y = $qy
+            $parameters = [Security.Cryptography.ECParameters]::new()
+            $parameters.Curve = [Security.Cryptography.ECCurve+NamedCurves]::nistP256
+            $parameters.Q = $q
+            $ecdsa = [Security.Cryptography.ECDsa]::Create()
+            try {
+                $ecdsa.ImportParameters($parameters)
+                return $ecdsa.VerifyData(
+                    $payload,
+                    [Convert]::FromBase64String($SignatureBase64),
+                    [Security.Cryptography.HashAlgorithmName]::SHA256)
+            } finally { $ecdsa.Dispose() }
+        } finally { $doc.Dispose() }
+    } catch {
+        return $false
+    }
+}
+
 function Test-PackageIntegrity {
     param([string]$Directory)
 
-    $hashFile = Join-Path $Directory 'package-hashes.sha256'
-
-    if (-not (Test-Path $hashFile)) {
-        throw "Package integrity manifest not found: $hashFile. Refusing to install an unverified payload."
+    # Authenticated payload trust chain:
+    #   Authenticode-signed Setup -> embedded Install-PathVeer.ps1 with built-in
+    #   ES256 public trust anchors -> signed package-inventory.json covering
+    #   EVERY file in the package -> exact file-set and SHA-256 verification ->
+    #   Authenticode on the three component executables.
+    # The unsigned package-hashes.sha256 is itself listed in the signed inventory
+    # as integrity metadata only; it is NEVER a trust anchor.
+    $inventoryPath = Join-Path $Directory 'package-inventory.json'
+    if (-not (Test-Path $inventoryPath)) {
+        throw "Signed package inventory not found: $inventoryPath. Refusing to install an unauthenticated payload."
     }
 
-    Write-Step 'Verifying package integrity...'
+    Write-Step 'Verifying signed package inventory...'
 
-    # P3: bind the payload to the (signed) Setup bootstrapper's own version.
-    # The hash inventory alone is unsigned, so a substituted package with a
-    # rewritten inventory would otherwise pass.
+    $rawInventory = Get-Content -LiteralPath $inventoryPath -Raw
+    $inventoryNode = [System.Text.Json.Nodes.JsonNode]::Parse($rawInventory)
+    if ($inventoryNode -isnot [System.Text.Json.Nodes.JsonObject]) {
+        throw 'Package inventory is not a JSON object. Refusing to install.'
+    }
+    $sigNode = $inventoryNode['signature']
+    if ($null -eq $sigNode -or [bool]$inventoryNode['signed'] -ne $true) {
+        throw "Package inventory is not signed: $inventoryPath. Refusing an unauthenticated payload."
+    }
+    $algorithm = [string]$sigNode['algorithm']
+    $keyId     = [string]$sigNode['keyId']
+    $sigValue  = [string]$sigNode['value']
+    if ($algorithm -ne 'ES256') {
+        throw "Unsupported package inventory signature algorithm '$algorithm'."
+    }
+    if (-not $TrustedReleaseKeys.ContainsKey($keyId)) {
+        throw "Package inventory signed by untrusted keyId '$keyId'. Installation aborted."
+    }
+
+    $devThumbprint = $env:PATHVEER_DEV_CODESIGN_THUMBPRINT
+    $isDevKey = $keyId -eq 'pv-meta-dev-2026-01'
+    if ($isDevKey -and [string]::IsNullOrWhiteSpace($devThumbprint)) {
+        throw 'Development-signed package inventory requires explicit PATHVEER_DEV_CODESIGN_THUMBPRINT. Refusing silent development trust.'
+    }
+
+    if (-not (Test-PathVeerEs256Signature -RawJson $rawInventory `
+            -PublicKeyBase64 $TrustedReleaseKeys[$keyId] -SignatureBase64 $sigValue)) {
+        throw "Package inventory ES256 signature is INVALID for keyId '$keyId'. Installation aborted; the existing installation is untouched."
+    }
+
+    $version = [string]$inventoryNode['version']
+    if ([string]$inventoryNode['product'] -ne 'PathVeer' -or [string]::IsNullOrWhiteSpace($version)) {
+        throw 'Signed package inventory is missing product/version metadata.'
+    }
+    # Bind the package to the (signed) Setup bootstrapper's own version.
+    if ($ExpectedVersion -and $version -ne $ExpectedVersion) {
+        throw "Package version '$version' does not match the installer version '$ExpectedVersion'. Installation aborted."
+    }
+
     $metadataPath = Join-Path $Directory 'package.json'
     if (-not (Test-Path $metadataPath)) {
         throw "package.json not found in $Directory. Refusing an unidentifiable payload."
     }
     $metadata = Get-Content $metadataPath -Raw | ConvertFrom-Json
-    if ($ExpectedVersion -and $metadata.version -ne $ExpectedVersion) {
-        throw "Package version '$($metadata.version)' does not match the installer version '$ExpectedVersion'. Installation aborted."
+    if ($metadata.product -ne 'PathVeer' -or $metadata.version -ne $version) {
+        throw "Package metadata does not match the signed inventory (version '$version'). Installation aborted."
+    }
+
+    $filesNode = $inventoryNode['files']
+    if ($null -eq $filesNode -or $filesNode -isnot [System.Text.Json.Nodes.JsonObject]) {
+        throw 'Signed package inventory has no files map. Refusing to install.'
+    }
+
+    $expectedFiles = @{}
+    foreach ($prop in $filesNode.AsObject()) {
+        $relative = $prop.Key
+        if ([string]::IsNullOrWhiteSpace($relative) -or
+            [IO.Path]::IsPathRooted($relative) -or
+            (($relative -split '[\\/]') -contains '..')) {
+            throw "Unsafe path in signed package inventory: $relative"
+        }
+        $key = $relative.ToLowerInvariant()
+        if ($expectedFiles.ContainsKey($key)) {
+            throw "Duplicate path in signed package inventory: $relative"
+        }
+        $expectedFiles[$key] = [string]$prop.Value
+    }
+    if ($expectedFiles.Count -lt 1) {
+        throw 'Signed package inventory contains zero files.'
+    }
+
+    # Enumerate the COMPLETE actual file set; refuse reparse points anywhere
+    # below the package root so no link can redirect reads outside the package.
+    foreach ($item in Get-ChildItem -LiteralPath $Directory -Recurse -Force) {
+        if ($item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing reparse point in package: $($item.FullName)"
+        }
+    }
+    $actualFiles = @{}
+    foreach ($file in Get-ChildItem -LiteralPath $Directory -Recurse -File -Force) {
+        $relative = [IO.Path]::GetRelativePath($Directory, $file.FullName).Replace('/', '\')
+        if ($relative -eq 'package-inventory.json') { continue }
+        if ([IO.Path]::IsPathRooted($relative) -or
+            (($relative -split '[\\/]') -contains '..')) {
+            throw "Unsafe package path: $relative"
+        }
+        $key = $relative.ToLowerInvariant()
+        if ($actualFiles.ContainsKey($key)) {
+            throw "Duplicate package path: $relative"
+        }
+        $actualFiles[$key] = $file.FullName
+    }
+
+    foreach ($key in $expectedFiles.Keys) {
+        if (-not $actualFiles.ContainsKey($key)) {
+            throw "Package file listed in signed inventory is missing: $key"
+        }
+    }
+    foreach ($key in $actualFiles.Keys) {
+        if (-not $expectedFiles.ContainsKey($key)) {
+            throw "Unexpected file not present in signed inventory: $key. Installation aborted."
+        }
     }
 
     $checked = 0
-
-    foreach ($line in Get-Content $hashFile) {
-        if ([string]::IsNullOrWhiteSpace($line)) { continue }
-
-        $parts = $line -split ' ', 2
-
-        if ($parts.Count -ne 2) {
-            throw "Malformed line in package manifest: $line"
+    foreach ($key in $expectedFiles.Keys) {
+        $expectedHash = $expectedFiles[$key]
+        if ($expectedHash -notmatch '^[0-9a-fA-F]{64}$') {
+            throw "Malformed SHA-256 in signed package inventory for '$key'."
         }
-
-        $expected = $parts[0].Trim()
-        $relative = $parts[1].Trim()
-
-        # P3: never follow an inventory entry outside the package directory.
-        if ([IO.Path]::IsPathRooted($relative) -or
-            (($relative -split '[\\/]') -contains '..')) {
-            throw "Unsafe path in package manifest: $relative"
+        $actualHash = (Get-FileHash -LiteralPath $actualFiles[$key] -Algorithm SHA256).Hash
+        if ($actualHash -ne $expectedHash) {
+            throw "Package integrity check FAILED for '$key'. Installation aborted; the existing installation is untouched."
         }
-
-        $full     = Join-Path $Directory $relative
-
-        if (-not (Test-Path $full)) {
-            throw "Package file listed in manifest is missing: $relative"
-        }
-
-        $actual = (Get-FileHash -Path $full -Algorithm SHA256).Hash
-
-        if ($actual -ne $expected) {
-            throw "Package integrity check FAILED for '$relative'. Installation aborted; the existing installation is untouched."
-        }
-
         $checked++
     }
 
-    # P3: the payload must carry valid Authenticode signatures. A development
+    # The payload must carry valid Authenticode signatures. A development
     # signature is accepted ONLY through the explicit development mechanism
     # (PATHVEER_DEV_CODESIGN_THUMBPRINT must equal the signer thumbprint), so
     # production installation never silently falls back to it.
@@ -282,7 +554,6 @@ function Test-PackageIntegrity {
 
         $signature = Get-AuthenticodeSignature -FilePath $exe
         if ($signature.Status -ne 'Valid') {
-            $devThumbprint = $env:PATHVEER_DEV_CODESIGN_THUMBPRINT
             $isDevSignature =
                 $devThumbprint -and
                 $signature.SignerCertificate -and
@@ -297,7 +568,7 @@ function Test-PackageIntegrity {
         }
     }
 
-    Write-Detail "$checked files verified against the package integrity manifest; component signatures checked."
+    Write-Detail "$checked files verified against the signed package inventory; component signatures checked."
 }
 
 function Stop-InstalledTrayIfRunning {
@@ -630,6 +901,21 @@ function Restore-PreviousInstallation {
         Write-Warning "Could not restore installation metadata/configuration: $($_.Exception.Message)"
     }
 
+    # Restore installation-owned SCM settings (binPath, start type, display
+    # name, description, failure actions/flag) before restarting the service.
+    try {
+        if ($Transaction['serviceConfig']) {
+            Restore-ServiceConfiguration -Name $ServiceName -Snapshot $Transaction['serviceConfig']
+        }
+        if ($Transaction['legacyExisted'] -and $Transaction['legacyStartArgument']) {
+            & sc.exe config $LegacyServiceName "start= $($Transaction['legacyStartArgument'])" | Out-Null
+            Write-Detail "Restored legacy IranDirect service startup type ($($Transaction['legacyStartArgument']))."
+        }
+    } catch {
+        $restored = $false
+        Write-Warning "Could not restore Service configuration: $($_.Exception.Message)"
+    }
+
     if ($Transaction['serviceWasRunning']) {
         try {
             Start-PathVeerService
@@ -653,6 +939,13 @@ function Complete-InterruptedTransaction {
     Write-Step "Found an incomplete installation transaction ($($transaction['id']) from $($transaction['startedAtUtc']))."
 
     if ([bool]$transaction['committed']) {
+        # Never delete the only valid copy of the previous installation on an
+        # ambiguous commit: the manifest must actually reflect the committed
+        # target version before rollback material is discarded.
+        $committedVersion = Get-InstalledVersion
+        if (-not $committedVersion -or $committedVersion -ne $transaction['targetVersion']) {
+            throw "An interrupted installation was marked committed, but install-manifest.json does not confirm version '$($transaction['targetVersion'])' (found '$committedVersion'). Recovery state is AMBIGUOUS: all material was preserved at $($transaction['rollbackDir']) and $TransactionPath. Inspect manually; nothing was deleted."
+        }
         Write-Detail 'The previous transaction was committed; completing its cleanup.'
         try {
             $rollback = Assert-PathUnderInstallRoot -Path $transaction['rollbackDir'] -Field 'rollbackDir'
@@ -1151,14 +1444,23 @@ function Invoke-Install {
         (Test-Path (Join-Path $InstallRoot 'Service'))
 
     Enter-InstallLock
+
+    # Recover (or finish) any transaction an earlier invocation left. This runs
+    # OUTSIDE the install-failure catch below so an AMBIGUOUS recovery state
+    # stops immediately while preserving all recovery material.
+    try {
+        Complete-InterruptedTransaction
+    } catch {
+        Exit-InstallLock
+        throw
+    }
+
     $script:InstallTransaction = $null
 
     try {
-        # Recover (or finish) any transaction an earlier invocation left.
-        Complete-InterruptedTransaction
-
-        # 2. Legacy authority down first.
+        # 2. Legacy authority down first (capture its startup type for rollback).
         $legacyExisted = Test-ServiceExists $LegacyServiceName
+        $legacySnapshot = if ($legacyExisted) { Get-ServiceConfigurationSnapshot $LegacyServiceName } else { $null }
 
         if ($legacyExisted) {
             Write-ProgressRecord -Stage 'StoppingLegacy' -Message 'Stopping legacy IranDirect service...'
@@ -1198,6 +1500,9 @@ function Invoke-Install {
             rollbackDir     = $rollbackDir
             stagingDir      = $StagingDir
             serviceWasRunning = [bool]$serviceWasRunning
+            serviceConfig     = Get-ServiceConfigurationSnapshot $ServiceName
+            legacyExisted     = [bool]$legacyExisted
+            legacyStartArgument = if ($legacySnapshot) { $legacySnapshot['startArgument'] } else { $null }
             phase           = 'prepared'
             committed       = $false
         }
@@ -1226,15 +1531,11 @@ function Invoke-Install {
         # 6. Point SCM at the canonical install root (never a dev checkout).
         Set-PathVeerService
 
-        # 7. CLI discoverability.
-        Add-CliToPath
+        # 7. CLI compatibility shim (inside the component dir, covered by rollback).
+        # Machine PATH and Tray autorun are NONessential external side effects and
+        # are therefore applied only AFTER commit (see below), so a failed install
+        # leaves no stale PATH or autorun entry.
         New-CliCompatibilityShim
-
-        if ($InstallTray) {
-            Set-TrayStartupEntry
-        } else {
-            Write-Detail 'Tray autorun not registered (pass -InstallTray to enable).'
-        }
 
         # 8. Start and prove health.
         $script:InstallTransaction['phase'] = 'starting'
@@ -1322,6 +1623,18 @@ function Invoke-Install {
         Remove-TransactionRecord
     } catch {
         Write-Warning "Post-commit cleanup was incomplete ($($_.Exception.Message)); the committed installation remains active. Recovery material: $RollbackRoot"
+    }
+
+    # Post-commit nonessential side effects (never applied to a rolled-back install).
+    try {
+        Add-CliToPath
+        if ($InstallTray) {
+            Set-TrayStartupEntry
+        } else {
+            Write-Detail 'Tray autorun not registered (pass -InstallTray to enable).'
+        }
+    } catch {
+        Write-Warning "Post-commit CLI PATH / Tray autorun update failed: $($_.Exception.Message). The committed installation remains active."
     }
 
     # 8. Only now retire the legacy service.
