@@ -81,6 +81,16 @@ if ($Child) {
     function Write-ResultRecord { param([bool]$Success, $Category, $Message) "$Success|$Category" | Set-Content (Join-Path $Root 'result.txt') }
     function Add-CliToPathQuiet { }
 
+    if ($env:PV_FAULT -eq 'stage-swap') {
+        # Simulate a non-elevated tamper of the package directory during the
+        # verification->staging window: staged bytes differ from signed inventory.
+        function Copy-ComponentToStaging {
+            param($Source, $Destination)
+            Copy-Item -LiteralPath $Source -Destination $Destination -Recurse -Force
+            Set-Content (Join-Path (Join-Path $Destination 'Service') 'PathVeer.Service.exe') 'substituted-after-verification'
+        }
+    }
+
     function Move-InstallItem {
         param($Source, $Destination)
         $script:MoveCalls++
@@ -104,7 +114,16 @@ if ($Child) {
     @{ product = 'PathVeer'; version = '2.0.0' } | ConvertTo-Json | Set-Content (Join-Path $package 'package.json')
     "x  placeholder" | Set-Content (Join-Path $package 'package-hashes.sha256')
 
-    if ($Scenario -in @('success-upgrade', 'invalid-package', 'activate-failure', 'readiness-failure', 'start-failure', 'manifest-failure', 'rollback-failure', 'scm-rollback', 'scm-success', 'boundary-pre-manifest', 'boundary-post-manifest-precommit', 'boundary-postcommit-precleanup', 'boundary-ambiguous-commit')) {
+    # Authenticated inventory as produced by Test-PackageIntegrity, for the REAL
+    # protected-stage revalidation in Install-Payload.
+    $script:VerifiedInventoryFiles = @{}
+    Get-ChildItem -LiteralPath $package -Recurse -File |
+        Where-Object { $_.FullName -match '\\(Service|Cli|Tray)\\' } | ForEach-Object {
+            $rel = [IO.Path]::GetRelativePath($package, $_.FullName).Replace('/', '\').ToLowerInvariant()
+            $script:VerifiedInventoryFiles[$rel] = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+        }
+
+    if ($Scenario -in @('success-upgrade', 'invalid-package', 'activate-failure', 'readiness-failure', 'start-failure', 'manifest-failure', 'rollback-failure', 'stage-swap', 'scm-rollback', 'scm-success', 'boundary-pre-manifest', 'boundary-post-manifest-precommit', 'boundary-postcommit-precleanup', 'boundary-ambiguous-commit')) {
         # Existing 1.0.0 installation with custom configuration.
         $script:ServiceState = 'Running'
         foreach ($component in @('Service', 'Cli', 'Tray')) {
@@ -586,6 +605,13 @@ Run-Scenario 'uninstall-preserves-state' @{
 }
 
 # --- 5A.2B: actual installer-owned SCM configuration rollback -------------
+Run-Scenario 'stage-swap' @{
+    'exits-nonzero'     = { param($r, $e, $o) $e -ne 0 }
+    'staged-rejected'   = { param($r, $e, $o) $o -match 'Staged payload integrity FAILED' }
+    'old-preserved'     = { param($r, $e, $o) (File-Text "$r\ProgramFiles\PathVeer\Service\PathVeer.Service.exe") -eq 'old-Service' -and (File-Text "$r\ProgramFiles\PathVeer\install-manifest.json") -match '1.0.0' }
+    'staging-removed'   = { param($r, $e, $o) -not (Test-Path "$r\ProgramFiles\PathVeer\.staging") }
+} 'stage-swap'
+
 Run-Scenario 'scm-rollback' @{
     'exits-nonzero'     = { param($r, $e, $o) $e -ne 0 }
     'old-binaries'      = { param($r, $e, $o) (File-Text "$r\ProgramFiles\PathVeer\Service\PathVeer.Service.exe") -eq 'old-Service' }

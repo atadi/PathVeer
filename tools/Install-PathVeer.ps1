@@ -572,6 +572,11 @@ function Test-PackageIntegrity {
         }
     }
 
+    # Cache the authenticated inventory for protected-stage revalidation before
+    # activation (closes the package-directory TOCTOU window).
+    $script:VerifiedInventoryFiles = $expectedFiles
+    $script:VerifiedInventoryVersion = $version
+
     Write-Detail "$checked files verified against the signed package inventory; component signatures checked."
 }
 
@@ -706,10 +711,65 @@ function Test-NewInstallReadiness {
     return (Test-PathVeerReadiness)
 }
 
+function Copy-ComponentToStaging {
+    # Seam for staging-copy fault injection in isolated tests.
+    param([string]$Source, [string]$Destination)
+    Copy-Item -LiteralPath $Source -Destination $Destination -Recurse -Force
+}
+
+function Test-StagedPayloadIntegrity {
+    # Revalidates the PROTECTED staged copy against the signed inventory before
+    # activation. This closes the window between package authentication and
+    # staging: the externally supplied package directory may be writable by a
+    # non-elevated process, whereas $StagingDir lives under the install root.
+    param([string]$Directory)
+
+    if (-not $script:VerifiedInventoryFiles) {
+        throw 'No authenticated package inventory is available for staged-payload verification.'
+    }
+
+    foreach ($item in Get-ChildItem -LiteralPath $Directory -Recurse -Force) {
+        if ($item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing reparse point in staged payload: $($item.FullName)"
+        }
+    }
+
+    $staged = @{}
+    foreach ($file in Get-ChildItem -LiteralPath $Directory -Recurse -File -Force) {
+        $relative = [IO.Path]::GetRelativePath($Directory, $file.FullName).Replace('/', '\').ToLowerInvariant()
+        if ($staged.ContainsKey($relative)) {
+            throw "Duplicate staged path: $relative"
+        }
+        $staged[$relative] = $file.FullName
+    }
+
+    foreach ($relative in $staged.Keys) {
+        if (-not ($relative -match '^(service|cli|tray)\\')) {
+            throw "Unexpected staged file outside verified components: $relative"
+        }
+        if (-not $script:VerifiedInventoryFiles.ContainsKey($relative)) {
+            throw "Staged file is not present in the signed inventory: $relative"
+        }
+        $expectedHash = $script:VerifiedInventoryFiles[$relative]
+        $actualHash = (Get-FileHash -LiteralPath $staged[$relative] -Algorithm SHA256).Hash
+        if ($actualHash -ne $expectedHash) {
+            throw "Staged payload integrity FAILED for '$relative'. Activation aborted; existing installation untouched."
+        }
+    }
+
+    foreach ($relative in $script:VerifiedInventoryFiles.Keys) {
+        if (($relative -match '^(service|cli|tray)\\') -and -not $staged.ContainsKey($relative)) {
+            throw "Authenticated component file missing from staged payload: $relative"
+        }
+    }
+
+    Write-Detail "$($staged.Count) staged files revalidated against the signed inventory."
+}
+
 function Install-Payload {
     param([string]$Directory, [string]$RollbackDirectory)
 
-    # Stage -> verify -> swap. The live install directory is never observed
+    # Stage -> revalidate -> swap. The live install directory is never observed
     # half-updated, and a bad payload is discarded before anything is replaced.
     Write-Step 'Staging payload...'
 
@@ -727,7 +787,7 @@ function Install-Payload {
             throw "Package is missing the '$component' component."
         }
 
-        Copy-Item $source -Destination $StagingDir -Recurse -Force
+        Copy-ComponentToStaging -Source $source -Destination $StagingDir
     }
 
     foreach ($required in @(
@@ -740,6 +800,8 @@ function Install-Payload {
             throw "Staged payload is missing $required. Staging discarded; existing installation untouched."
         }
     }
+
+    Test-StagedPayloadIntegrity $StagingDir
 
     Write-Step 'Swapping binaries into the install root...'
 
