@@ -483,6 +483,10 @@ function Test-PackageIntegrity {
             (($relative -split '[\\/]') -contains '..')) {
             throw "Unsafe path in signed package inventory: $relative"
         }
+        # Signature metadata must never hash itself (self-referential/circular).
+        if ($relative -ieq 'package-inventory.json') {
+            throw 'Signed package inventory contains a self-referential entry; refusing to install.'
+        }
         $key = $relative.ToLowerInvariant()
         if ($expectedFiles.ContainsKey($key)) {
             throw "Duplicate path in signed package inventory: $relative"

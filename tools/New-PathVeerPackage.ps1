@@ -157,6 +157,14 @@ function New-HashManifest {
         Remove-Item $hashFile -Force
     }
 
+    # Remove any previous inventory BEFORE hashing so neither the hash sidecar
+    # nor the regenerated inventory can ever self-reference a prior inventory
+    # (a self-referential hash cannot be satisfied by the final signed bytes).
+    $inventoryPath = Join-Path $canonicalRoot 'package-inventory.json'
+    if (Test-Path $inventoryPath) {
+        Remove-Item $inventoryPath -Force
+    }
+
     $lines = New-Object System.Collections.Generic.List[string]
 
     # Windows PowerShell 5.1 (.NET Framework) does not provide
@@ -200,16 +208,15 @@ function New-HashManifest {
     # runtime DLLs, PDBs and config files). Released packages get this inventory
     # signed by Sign-ReleaseManifest.ps1 after Authenticode signing; the elevated
     # installer refuses an unsigned inventory or any file-set mismatch.
-    $inventoryPath = Join-Path $canonicalRoot 'package-inventory.json'
-    if (Test-Path $inventoryPath) {
-        Remove-Item $inventoryPath -Force
-    }
-
     $files = [ordered]@{}
     foreach ($line in $lines) {
         $sep = $line.IndexOf(' ')
         $files[$line.Substring($sep + 1)] = $line.Substring(0, $sep)
     }
+    # The hash sidecar is finalized above (excluding itself and the inventory),
+    # so the signed inventory CAN cover its final bytes without any circularity.
+    $files['package-hashes.sha256'] =
+        (Get-FileHash -Path $hashFile -Algorithm SHA256).Hash.ToLowerInvariant()
 
     $inventory = [ordered]@{
         schemaVersion = 1
