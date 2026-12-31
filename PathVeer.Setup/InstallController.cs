@@ -232,6 +232,18 @@ public sealed class InstallController
                 CreateNoWindow = true,
             };
 
+            // Make the explicitly authorized development identity part of the
+            // installer child's environment. Setup restores this process-only
+            // value after the UAC relaunch when necessary.
+            string? developmentThumbprint = Environment.GetEnvironmentVariable(
+                Program.DevelopmentTrustEnvironmentVariable,
+                EnvironmentVariableTarget.Process);
+            if (!string.IsNullOrWhiteSpace(developmentThumbprint))
+            {
+                psi.Environment[Program.DevelopmentTrustEnvironmentVariable] =
+                    developmentThumbprint;
+            }
+
             if (!TryFindExecutable("pwsh.exe"))
             {
                 psi.FileName = "powershell.exe";

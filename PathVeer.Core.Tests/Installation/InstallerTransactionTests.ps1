@@ -357,6 +357,15 @@ if ($Child) {
                     }
                 }
             }
+            if ($env:PV_FAULT -eq 'dev-cert-mismatch') {
+                return [pscustomobject]@{
+                    Status = 'UnknownError'
+                    SignerCertificate = [pscustomobject]@{
+                        Thumbprint = '0000000000000000000000000000000000000000'
+                        Subject = 'CN=PathVeer Development Code Signing'
+                    }
+                }
+            }
             return [pscustomobject]@{ Status = 'Valid'; SignerCertificate = $null }
         }
 
@@ -448,8 +457,18 @@ if ($Child) {
                     Set-TestPackageInventory $package -KeyId 'pv-meta-dev-2026-01'
                 }
                 'security-dev-explicit' {
+                    $env:PATHVEER_DEV_CODESIGN_THUMBPRINT = '0123456789ABCDEF0123456789ABCDEF01234567'
+                    $env:PV_FAULT = 'dev-cert'
+                    Set-TestPackageInventory $package -KeyId 'pv-meta-dev-2026-01'
+                }
+                'security-dev-malformed-thumbprint' {
                     $env:PATHVEER_DEV_CODESIGN_THUMBPRINT = 'DEVTESTTHUMBPRINT'
                     $env:PV_FAULT = 'dev-cert'
+                    Set-TestPackageInventory $package -KeyId 'pv-meta-dev-2026-01'
+                }
+                'security-dev-wrong-thumbprint' {
+                    $env:PATHVEER_DEV_CODESIGN_THUMBPRINT = '1111111111111111111111111111111111111111'
+                    $env:PV_FAULT = 'dev-cert-mismatch'
                     Set-TestPackageInventory $package -KeyId 'pv-meta-dev-2026-01'
                 }
                 'security-unsigned-release-rejected' {
@@ -670,6 +689,8 @@ Run-Scenario 'security-unsafe-inventory-path' @{ 'rejected' = { param($r, $e, $o
 Run-Scenario 'security-reparse-point'         @{ 'rejected' = { param($r, $e, $o) $o -match 'SECURITY_REJECTED' } }
 Run-Scenario 'security-dev-silent'            @{ 'rejected' = { param($r, $e, $o) $o -match 'SECURITY_REJECTED' } }
 Run-Scenario 'security-dev-explicit'          @{ 'accepted' = { param($r, $e, $o) $o -match 'SECURITY_ACCEPTED' } }
+Run-Scenario 'security-dev-malformed-thumbprint' @{ 'rejected' = { param($r, $e, $o) $o -match 'SECURITY_REJECTED' } }
+Run-Scenario 'security-dev-wrong-thumbprint'  @{ 'rejected' = { param($r, $e, $o) $o -match 'SECURITY_REJECTED' } }
 Run-Scenario 'security-unsigned-release-rejected' @{ 'rejected' = { param($r, $e, $o) $o -match 'SECURITY_REJECTED' } }
 
 "== SUMMARY =="

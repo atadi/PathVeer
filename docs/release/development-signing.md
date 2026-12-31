@@ -127,6 +127,8 @@ production trust set is unaffected.
   (`AZURE_*`, `PATHVEER_SIGN_PFX`, `PATHVEER_SIGN_THUMBPRINT`).
 - `Development/Signed` without `PATHVEER_DEV_CODESIGN_THUMBPRINT` → hard fail.
 - Dev signing + production publish environment → hard fail.
+- `New-PathVeerRelease.ps1` requires a clean Git working tree before allocating
+  immutable release artifacts (`tools/Assert-PathVeerCleanGitTree.ps1`).
 - No dev key is merged into `BuiltInReleaseTrust` (production C# verifier).
 
 ## Validation

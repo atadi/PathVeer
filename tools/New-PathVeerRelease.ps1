@@ -81,6 +81,7 @@ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $OutputDirectory = Join-Path $RepoRoot 'artifacts\releases'
 }
 
+$CleanTreeGuard = Join-Path $PSScriptRoot 'Assert-PathVeerCleanGitTree.ps1'
 $PackageStep  = Join-Path $PSScriptRoot 'New-PathVeerPackage.ps1'
 $SignStep     = Join-Path $PSScriptRoot 'Sign-PathVeerArtifacts.ps1'
 $SignManifestStep = Join-Path $PSScriptRoot 'Sign-ReleaseManifest.ps1'
@@ -89,6 +90,18 @@ $VersionedReleaseRoot = Join-Path $OutputDirectory "$Version"
 $ArchReleaseRoot      = Join-Path $VersionedReleaseRoot $RuntimeIdentifier
 $SetupExeName         = "PathVeerSetup-$Version-$RuntimeIdentifier.exe"
 $ZipName              = "PathVeer-$Version-$RuntimeIdentifier.zip"
+
+# --- Fail-closed source provenance guard (release-engineering safety) ------
+# Immutable versioned artifacts must be reproducible from a committed source
+# revision. Refuse a dirty/untracked tree before any output directory is
+# allocated. Normal development builds are unaffected because they do not use
+# this release entrypoint.
+& pwsh -NoLogo -NoProfile -File $CleanTreeGuard -RepoRoot $RepoRoot
+if ($LASTEXITCODE -ne 0) {
+    Write-Error ("Release build refused: the Git working tree at '$RepoRoot' must be clean " +
+                 "before immutable release artifacts are allocated.")
+    exit 1
+}
 
 # --- Fail-closed overwrite guard (release-engineering safety) -------------
 # A frozen/certified release artifact (e.g. devsign.N, beta.1) must never be

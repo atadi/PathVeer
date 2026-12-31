@@ -121,26 +121,114 @@ public sealed class DistributionTests
 
     // --- Release build (New-PathVeerRelease.ps1) -------------------------------
 
-    private static int RunReleaseBuild(string version, string mode, string outRoot)
+    private static (int exitCode, string stdout, string stderr) RunCapture(
+        string fileName, IEnumerable<string> args)
     {
-        var script = Path.Combine(ToolsDir, "New-PathVeerRelease.ps1");
         var psi = new ProcessStartInfo
         {
-            FileName = "pwsh",
-            Arguments = $"-NoLogo -NoProfile -File \"{script}\" " +
-                        $"-Version {version} -Mode {mode} -OutputDirectory \"{outRoot}\" -Channel beta",
+            FileName = fileName,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false
         };
+        foreach (string a in args) psi.ArgumentList.Add(a);
         using var p = Process.Start(psi)!;
         var so = p.StandardOutput.ReadToEndAsync();
         var se = p.StandardError.ReadToEndAsync();
         p.WaitForExit();
         Task.WaitAll(so, se);
-        if (p.ExitCode != 0)
-            throw new Exception($"Release build exited {p.ExitCode}.\nSTDOUT:\n{so.Result}\nSTDERR:\n{se.Result}");
-        return p.ExitCode;
+        return (p.ExitCode, so.Result, se.Result);
+    }
+
+    /// <summary>
+    /// Release builds require a clean Git tree (immutable artifact provenance).
+    /// When the developer checkout is dirty, publish the current working files
+    /// into a disposable clean repository so this test remains runnable while
+    /// still exercising the real clean-source contract.
+    /// </summary>
+    private static string CreateCleanReleaseSourceCopy()
+    {
+        var status = RunCapture("git",
+            new[] { "-C", RepoRoot, "status", "--porcelain=v1", "--untracked-files=all" });
+        if (status.exitCode != 0)
+            throw new Exception($"git status failed: {status.stderr}");
+        if (string.IsNullOrWhiteSpace(status.stdout))
+            return RepoRoot;
+
+        string copyRoot = Path.Combine(
+            Path.GetTempPath(), "pv-release-src-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(copyRoot);
+        try
+        {
+            var listed = RunCapture("git",
+                new[] { "-C", RepoRoot, "ls-files", "-z", "-co", "--exclude-standard" });
+            if (listed.exitCode != 0)
+                throw new Exception($"git ls-files failed: {listed.stderr}");
+
+            foreach (string rel in listed.stdout.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string source = Path.Combine(RepoRoot, rel);
+                if (!File.Exists(source)) continue;
+                string destination = Path.Combine(copyRoot, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                File.Copy(source, destination, overwrite: true);
+            }
+
+            foreach (string[] gitArgs in new[]
+            {
+                new[] { "-C", copyRoot, "init", "-q" },
+                new[] { "-C", copyRoot, "config", "user.name", "PathVeer Release Test" },
+                new[] { "-C", copyRoot, "config", "user.email", "release-test@example.invalid" },
+                new[] { "-C", copyRoot, "add", "-A" },
+                new[] { "-C", copyRoot, "commit", "-q", "-m", "test-snapshot" },
+            })
+            {
+                var result = RunCapture("git", gitArgs);
+                if (result.exitCode != 0)
+                    throw new Exception($"git {string.Join(' ', gitArgs)} failed: {result.stderr}");
+            }
+
+            return copyRoot;
+        }
+        catch
+        {
+            try { Directory.Delete(copyRoot, recursive: true); } catch { }
+            throw;
+        }
+    }
+
+    private static int RunReleaseBuild(string version, string mode, string outRoot)
+    {
+        string sourceRoot = CreateCleanReleaseSourceCopy();
+        bool ownsSource = !string.Equals(sourceRoot, RepoRoot, StringComparison.OrdinalIgnoreCase);
+        try
+        {
+            var script = Path.Combine(sourceRoot, "tools", "New-PathVeerRelease.ps1");
+            var psi = new ProcessStartInfo
+            {
+                FileName = "pwsh",
+                Arguments = $"-NoLogo -NoProfile -File \"{script}\" " +
+                            $"-Version {version} -Mode {mode} -OutputDirectory \"{outRoot}\" -Channel beta",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            using var p = Process.Start(psi)!;
+            var so = p.StandardOutput.ReadToEndAsync();
+            var se = p.StandardError.ReadToEndAsync();
+            p.WaitForExit();
+            Task.WaitAll(so, se);
+            if (p.ExitCode != 0)
+                throw new Exception($"Release build exited {p.ExitCode}.\nSTDOUT:\n{so.Result}\nSTDERR:\n{se.Result}");
+            return p.ExitCode;
+        }
+        finally
+        {
+            if (ownsSource)
+            {
+                try { Directory.Delete(sourceRoot, recursive: true); } catch { }
+            }
+        }
     }
 
     [Fact]

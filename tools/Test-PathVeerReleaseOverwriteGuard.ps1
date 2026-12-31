@@ -3,7 +3,9 @@
     Focused fail-closed test for the New-PathVeerRelease.ps1 overwrite guard.
 
 .DESCRIPTION
-    Reproduces section 17 of the certification-closure requirements:
+    Reproduces section 17 of the certification-closure requirements with a
+    disposable clean Git repository so the separate clean-tree guard does not
+    mask the overwrite behavior:
 
     A. nonexistent disposable version -> guard does not block creation path
        (the guard is a simple Test-Path; absence proceeds to the normal build).
@@ -27,14 +29,35 @@ $ErrorActionPreference = 'Stop'
 
 $RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $ReleaseTool = Join-Path $RepoRoot 'tools\New-PathVeerRelease.ps1'
+$CleanGuard = Join-Path $RepoRoot 'tools\Assert-PathVeerCleanGitTree.ps1'
 if (-not (Test-Path -LiteralPath $ReleaseTool)) { Write-Error "missing $ReleaseTool"; exit 1 }
+if (-not (Test-Path -LiteralPath $CleanGuard)) { Write-Error "missing $CleanGuard"; exit 1 }
 
 $disp = '1.0.0-guardtest-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-$outRoot = Join-Path $env:TEMP ('PathVeer.GuardTest.' + [guid]::NewGuid().ToString('N'))
+$tempRoot = Join-Path $env:TEMP ('PathVeer.GuardTest.' + [guid]::NewGuid().ToString('N'))
+$repoCopy = Join-Path $tempRoot 'repo'
+$outRoot = Join-Path $tempRoot 'out'
 
-function Cleanup { if (Test-Path $outRoot) { Remove-Item $outRoot -Recurse -Force -ErrorAction SilentlyContinue } }
+function Cleanup { if (Test-Path $tempRoot) { Remove-Item $tempRoot -Recurse -Force -ErrorAction SilentlyContinue } }
 Cleanup
 try {
+    # Disposable clean Git repo with the two guard-stage scripts only. The
+    # overwrite guard fires before any packaging/signing helper is needed.
+    $toolsCopy = Join-Path $repoCopy 'tools'
+    New-Item -ItemType Directory -Path $toolsCopy -Force | Out-Null
+    Copy-Item -LiteralPath $ReleaseTool -Destination (Join-Path $toolsCopy 'New-PathVeerRelease.ps1')
+    Copy-Item -LiteralPath $CleanGuard -Destination (Join-Path $toolsCopy 'Assert-PathVeerCleanGitTree.ps1')
+    'fixture' | Set-Content -LiteralPath (Join-Path $repoCopy 'README.txt') -Encoding ASCII
+    & git -C $repoCopy init -q
+    if ($LASTEXITCODE -ne 0) { throw 'git init failed' }
+    & git -C $repoCopy config user.name 'PathVeer Guard Test'
+    & git -C $repoCopy config user.email 'guard-test@example.invalid'
+    & git -C $repoCopy add -A
+    & git -C $repoCopy commit -q -m 'fixture'
+    if ($LASTEXITCODE -ne 0) { throw 'git commit failed' }
+
+    $copiedReleaseTool = Join-Path $toolsCopy 'New-PathVeerRelease.ps1'
+
     # --- B + C: pre-create the arch release root with a sentinel ----------
     $archRoot = Join-Path $outRoot ($disp + '\win-x64')
     New-Item -ItemType Directory -Force -Path $archRoot | Out-Null
@@ -44,7 +67,7 @@ try {
     $beforeWrite = (Get-Item $sentinel).LastWriteTimeUtc
 
     # Invoke the real release tool against the pre-existing disposable output.
-    & pwsh -NoLogo -NoProfile -File $ReleaseTool -Version $disp -OutputDirectory $outRoot -Mode Development/Unsigned 2>&1 | Out-Null
+    & pwsh -NoLogo -NoProfile -File $copiedReleaseTool -Version $disp -OutputDirectory $outRoot -Mode Development/Unsigned 2>&1 | Out-Null
     $exit = $LASTEXITCODE
 
     if ($exit -eq 0) {

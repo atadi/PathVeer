@@ -446,6 +446,9 @@ function Test-PackageIntegrity {
     if ($isDevKey -and [string]::IsNullOrWhiteSpace($devThumbprint)) {
         throw 'Development-signed package inventory requires explicit PATHVEER_DEV_CODESIGN_THUMBPRINT. Refusing silent development trust.'
     }
+    if ($isDevKey -and $devThumbprint -notmatch '^[0-9A-Fa-f]{40}$') {
+        throw 'Development-signed package inventory requires PATHVEER_DEV_CODESIGN_THUMBPRINT to be a 40-character hexadecimal certificate thumbprint. Refusing malformed development authorization.'
+    }
 
     if (-not (Test-PathVeerEs256Signature -RawJson $rawInventory `
             -PublicKeyBase64 $TrustedReleaseKeys[$keyId] -SignatureBase64 $sigValue)) {

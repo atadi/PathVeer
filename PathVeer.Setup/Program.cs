@@ -24,6 +24,10 @@ namespace PathVeer.Setup;
 /// </summary>
 public static class Program
 {
+    internal const string DevelopmentTrustArgument = "--dev-trust-thumbprint";
+    internal const string DevelopmentTrustEnvironmentVariable =
+        "PATHVEER_DEV_CODESIGN_THUMBPRINT";
+
     private const string ScriptResourceName =
         "PathVeer.Setup.Resources.Install-PathVeer.ps1";
 
@@ -67,6 +71,21 @@ public static class Program
 
     public static int Main(string[] args)
     {
+        DevelopmentTrustArgumentParseResult developmentTrust =
+            ParseDevelopmentTrustArgument(args);
+        if (developmentTrust.Error is not null)
+        {
+            SafeWriteError("ERROR: " + developmentTrust.Error);
+            return SetupExitCodes.InvalidArguments;
+        }
+        if (developmentTrust.Thumbprint is not null)
+        {
+            Environment.SetEnvironmentVariable(
+                DevelopmentTrustEnvironmentVariable,
+                developmentTrust.Thumbprint,
+                EnvironmentVariableTarget.Process);
+        }
+
         // NOTE: do NOT set Console.Title here. This is a Windows GUI (WinExe)
         // bootstrapper; when launched from Explorer there is no console handle,
         // and Console.Title throws IOException ("The handle is invalid"),
@@ -457,13 +476,13 @@ public static class Program
             Verb = "runas",
         };
 
-        startInfo.ArgumentList.Add("--launch-operation-id");
-        startInfo.ArgumentList.Add(operationId);
-
-        if (quiet) startInfo.ArgumentList.Add("/quiet");
-        foreach (string a in args)
+        string? developmentThumbprint = Environment.GetEnvironmentVariable(
+            DevelopmentTrustEnvironmentVariable,
+            EnvironmentVariableTarget.Process);
+        foreach (string argument in BuildElevationArguments(
+                     args, quiet, developmentThumbprint, operationId))
         {
-            startInfo.ArgumentList.Add(a);
+            startInfo.ArgumentList.Add(argument);
         }
 
         try
@@ -506,6 +525,99 @@ public static class Program
             return SetupExitCodes.FromElevationDenied();
         }
     }
+
+    // ShellExecute("runas") creates a new elevated environment block and does
+    // not reliably preserve process-only variables from the medium-integrity
+    // parent. Carry the explicit development signer identity as an internal
+    // argument; Main validates it and restores it only in the elevated process
+    // environment for InstallController's PowerShell child. Arguments are
+    // returned as distinct tokens for ProcessStartInfo.ArgumentList so values
+    // containing spaces or quotes never depend on shell quoting rules.
+    internal static IReadOnlyList<string> BuildElevationArguments(
+        IReadOnlyList<string> args,
+        bool quiet,
+        string? developmentThumbprint,
+        string operationId)
+    {
+        var result = new List<string>
+        {
+            "--launch-operation-id",
+            operationId,
+        };
+
+        if (IsValidDevelopmentThumbprint(developmentThumbprint))
+        {
+            result.Add(DevelopmentTrustArgument);
+            result.Add(developmentThumbprint!.ToUpperInvariant());
+        }
+
+        if (quiet) result.Add("/quiet");
+        foreach (string argument in args)
+        {
+            result.Add(argument);
+        }
+
+        return result;
+    }
+
+    internal readonly record struct DevelopmentTrustArgumentParseResult(
+        bool IsSpecified,
+        string? Thumbprint,
+        string? Error);
+
+    internal static DevelopmentTrustArgumentParseResult
+        ParseDevelopmentTrustArgument(IReadOnlyList<string> args)
+    {
+        bool specified = false;
+        string? thumbprint = null;
+
+        for (int i = 0; i < args.Count; i++)
+        {
+            if (!string.Equals(args[i], DevelopmentTrustArgument,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            specified = true;
+            if (i + 1 >= args.Count)
+            {
+                return new DevelopmentTrustArgumentParseResult(
+                    true,
+                    null,
+                    $"{DevelopmentTrustArgument} requires a 40-character " +
+                    "hexadecimal certificate thumbprint.");
+            }
+
+            string candidate = args[++i];
+            if (!IsValidDevelopmentThumbprint(candidate))
+            {
+                return new DevelopmentTrustArgumentParseResult(
+                    true,
+                    null,
+                    $"Invalid {DevelopmentTrustArgument} value: expected a " +
+                    "40-character hexadecimal certificate thumbprint.");
+            }
+
+            string normalized = candidate.ToUpperInvariant();
+            if (thumbprint is not null &&
+                !string.Equals(thumbprint, normalized, StringComparison.Ordinal))
+            {
+                return new DevelopmentTrustArgumentParseResult(
+                    true,
+                    null,
+                    $"{DevelopmentTrustArgument} was specified more than once " +
+                    "with conflicting values.");
+            }
+
+            thumbprint = normalized;
+        }
+
+        return new DevelopmentTrustArgumentParseResult(specified, thumbprint, null);
+    }
+
+    internal static bool IsValidDevelopmentThumbprint(string? value) =>
+        value is { Length: 40 } && value.All(Uri.IsHexDigit);
 
     private static string ThisVersion()
     {
